@@ -336,10 +336,12 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
             // One AP bundle can create one SAP invoice per supplier. Keep the compact legacy
             // SapDocNo field intact and expose the per-supplier IDs from PostLog for the detail UI.
             await using var conn = await GetDbAsync();
-            var numbers = await conn.QueryAsync<string>(
-                "SELECT SapDocNo FROM ocr.PostLog WHERE DocId=@docId AND Module IN ('AP','II') AND Success=1 AND ISNULL(SapDocNo,'')<>'' ORDER BY LogId",
+            var submissions = await conn.QueryAsync<PostedBefore>(
+                "SELECT SapDocNo, PayloadJson FROM ocr.PostLog WHERE DocId=@docId AND Module IN ('AP','II') AND Success=1 AND ISNULL(SapDocNo,'')<>'' ORDER BY LogId DESC",
                 new { docId });
-            d["sapDocNos"] = numbers.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var invoices = submissions.DistinctBy(row => row.SapDocNo, StringComparer.OrdinalIgnoreCase).ToArray();
+            d["sapDocNos"] = invoices.Select(row => row.SapDocNo).ToArray();
+            d["sapInvoices"] = invoices.Select(DescribeSapInvoice).ToArray();
             // The vendor codes the server swaps at send time (dev tenant only; empty otherwise), so the
             // "Confirm send" box can show the code that actually goes to SAP.
             d["sapVendorMap"] = config.SapSupplierInvoiceVendorMap;
@@ -812,7 +814,8 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
         if (currentModule is "AP" or "II" && cat.Length > 0)
             newModule = cat == "EXPENSE"
                 ? "II"
-                : ((Dictionary<string, object?>)current["header"]!).GetStr("poRef").Trim().Length > 0 ? "AP" : "II";
+                : cat is "INVENTORY" or "INVENTORY_PO"
+                    || ((Dictionary<string, object?>)current["header"]!).GetStr("poRef").Trim().Length > 0 ? "AP" : "II";
 
         await using (var conn = await GetDbAsync())
             await conn.ExecuteAsync(
@@ -951,6 +954,7 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
         await jobLog.FinishAsync(reocrJob, pd.Provider == "failed" ? "FAILED" : "SUCCESS", tokensIn: pd.TokensIn,
             tokensOut: pd.TokensOut, cost: pd.Cost, costCurrency: pd.CostCurrency, provider: pd.Provider,
             model: usage.Requests.FirstOrDefault()?.Model, message: pd.Note, pageCount: pd.Pages);
+        MgtOcr.Api.Services.DocumentIngestService.ApplyPlannedDeliveryCategory(module, doc.GetStr("apDocCategory"), pd.Header);
         if (previewMissing)
         {
             var itemNote = ExtConversion.OcrPrefillsItemNote(module, config, docCompany);
@@ -1797,7 +1801,10 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
 
         var header = oldHeader; var lines = oldLines;
         if (locked) { newHeader = null; newLines = null; }
-        if (newHeader != null) { await repo.UpdateHeaderAsync(docId, module, newHeader); header = newHeader; }
+        header = newHeader ?? oldHeader;
+        var categoryCorrected = !locked && MgtOcr.Api.Services.DocumentIngestService.ApplyPlannedDeliveryCategory(
+            module, doc.GetStr("apDocCategory"), header);
+        if (newHeader != null || categoryCorrected) await repo.UpdateHeaderAsync(docId, module, header);
         if (newLines != null)
         {
             await repo.SaveLinesAsync(module, docId, newLines.OfType<Dictionary<string, object?>>().ToList());
@@ -2134,13 +2141,15 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
     /// A purchase-order lookup that fails then stops the post; on the preview route it does not,
     /// so the screen can still show what would be sent (and say which items are unmatched) while
     /// the gateway authorization for API_PURCHASEORDER_PROCESS_SRV is still missing.</param>
-    private async Task<(List<Dictionary<string, object?>> Payloads, Dictionary<string, object?> Res)> PayloadForAsync(Dictionary<string, object?> doc, Dictionary<string, object?>? manual = null, bool forPost = false)
+    private async Task<(List<Dictionary<string, object?>> Payloads, Dictionary<string, object?> Res)> PayloadForAsync(Dictionary<string, object?> doc, Dictionary<string, object?>? manual = null, bool forPost = false, Dictionary<string, object?>? selection = null)
     {
         var module = doc.GetStr("module");
         var header = (Dictionary<string, object?>)doc["header"]!;
+        MgtOcr.Api.Services.DocumentIngestService.ApplyPlannedDeliveryCategory(module, doc.GetStr("apDocCategory"), header);
         // Every tax invoice needs its issuer's Tax ID before anything goes to SAP (Accounting,
         // 2026-11-12). The preview still opens so the person can see what is missing.
-        if (forPost && !Export.GoodsInvoiceTax.Applies(doc) && module is "AP" or "II"
+        if (selection != null && module != "AP") throw new HttpApiException(400, "Select a shipping invoice in AP.");
+        if (selection == null && forPost && !Export.GoodsInvoiceTax.Applies(doc) && module is "AP" or "II"
             && Export.DeferredVatReversal.MissingTaxIds(doc) is { Count: > 0 } noTaxId)
             throw new HttpApiException(400, Export.DeferredVatReversal.MissingTaxIdMessage(noTaxId));
         var companyCode = module == "SO"
@@ -2206,6 +2215,8 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
             // too: its charges are spread over the PO items that accrued each condition, and only
             // the purchase order says which items those are.
             var isDeliveryCostDoc = header.GetStr("refDocType").Trim() is "2" or "3";
+            if (module == "AP" && isDeliveryCostDoc && poRef.Length == 0)
+                throw new HttpApiException(400, "Enter the purchasing order before preparing a planned delivery-cost invoice.");
             // Items assigned by hand still want the PO's own unit and currency: without the read,
             // the line's unit went as the document printed it ("Gram") and SAP refused the whole
             // invoice ("Property 'PurchaseOrderQuantityUnit' has invalid value 'Gram'"). Read it
@@ -2354,7 +2365,27 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
             string SameParty(string code) =>
                 config.SapSupplierInvoiceVendorMap.TryGetValue(code.Trim(), out var to) ? to : code.Trim();
             var vendors = Export.SupplierInvoicePayload.VendorsOf(doc, SameParty);
-            if (vendors.Count <= 1)
+            if (selection != null)
+            {
+                foreach (var line in lines.Where(l => l.GetStr("extCode").Trim().ToUpperInvariant() is not ("VAT" or "WHT" or "DUTY")))
+                {
+                    var owner = (line.Get("extra") as Dictionary<string, object?>).GetStr("vendorCode").Trim();
+                    if (owner.Length == 0) owner = party;
+                    owner = SameParty(owner);
+                    if (owner.Length > 0 && !vendors.Contains(owner)) vendors.Add(owner);
+                }
+                var selected = SameParty(selection.GetStr("vendor"));
+                if (module != "AP" || !isDeliveryCostDoc || Export.SapImportSupplierInvoiceExcel.IsPoKeyed(doc)
+                    || !vendors.Contains(selected, StringComparer.OrdinalIgnoreCase))
+                    throw new HttpApiException(400, "Selected shipping invoice is no longer available. Review the vendor again.");
+                if (forPost && Export.DeferredVatReversal.MissingTaxIds(doc, t =>
+                    SameParty(t.GetStr("vendorCode").Trim() is { Length: > 0 } owner ? owner : party) == selected)
+                    is { Count: > 0 } missingIds)
+                    throw new HttpApiException(400, Export.DeferredVatReversal.MissingTaxIdMessage(missingIds));
+                res["otherVendors"] = vendors.Where(v => v != selected).ToArray();
+                vendors = [selected];
+            }
+            if (selection == null && vendors.Count <= 1)
             {
                 var goodsTax = await ResolveGoodsTaxAsync(doc, party, forPost);
                 if (goodsTax.Issue.Length > 0) throw new HttpApiException(400, goodsTax.Issue);
@@ -2405,6 +2436,14 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
             }
             if (split.Count == 0 && heldBack.Count > 0)
                 throw new HttpApiException(400, string.Join(" | ", heldBack.Select(h => h.GetStr("message"))));
+            if (selection != null)
+            {
+                var reference = selection.GetStr("reference");
+                if (split.Count != 1 || split[0].GetStr("SupplierInvoiceIDByInvcgParty") != reference
+                    || decimal.Round(Convert.ToDecimal(selection.Get("amount"), System.Globalization.CultureInfo.InvariantCulture), 2)
+                       != decimal.Parse(split[0].GetStr("InvoiceGrossAmount"), System.Globalization.CultureInfo.InvariantCulture))
+                    throw new HttpApiException(400, "The selected invoice reference or amount differs from the SAP payload. Review the invoice before sending.");
+            }
             if (heldBack.Count > 0) res["heldBack"] = heldBack;
             return (TestReference(split, doc), res);
         }
@@ -2479,6 +2518,34 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
                         StringComparison.OrdinalIgnoreCase) ? null : mapped;
                 }
         return payload;
+    }
+
+    private static object DescribeSapInvoice(PostedBefore entry)
+    {
+        var payload = new Dictionary<string, object?>();
+        try
+        {
+            payload = JsonBodyHelpers.Unwrap(
+                JsonSerializer.Deserialize<Dictionary<string, object?>>(entry.PayloadJson ?? "{}") ?? new());
+        }
+        catch (JsonException) { /* Keep the SAP document number visible for older log rows. */ }
+
+        var purchaseItems = payload.Get("to_SuplrInvcItemPurOrdRef");
+        var rows = (purchaseItems as List<object?>
+            ?? (purchaseItems as Dictionary<string, object?>).Get("results") as List<object?>
+            ?? []).OfType<Dictionary<string, object?>>().ToArray();
+        return new
+        {
+            sapDocNo = entry.SapDocNo,
+            vendor = payload.GetStr("InvoicingParty"),
+            reference = payload.GetStr("SupplierInvoiceIDByInvcgParty"),
+            amount = payload.GetStr("InvoiceGrossAmount"),
+            currency = payload.GetStr("DocumentCurrency"),
+            parked = payload.GetStr("SupplierInvoiceStatus") == "A",
+            conditions = rows.Select(row => row.GetStr("SuplrInvcDeliveryCostCndnType").Trim())
+                .Where(code => code.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+            hasGoodsItems = rows.Any(row => row.GetStr("SuplrInvcDeliveryCostCndnType").Trim().Length == 0),
+        };
     }
 
     private sealed class PostedBefore
@@ -2561,22 +2628,31 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
         var group = config.CompanyForUser(user.PrimaryCompany?.CompanyCode, user.SalesOrganization)?.AuthorizationGroup;
         if (string.IsNullOrWhiteSpace(group))
             return new(Issue: "No SAP Business Partner authorization group is configured for this company.");
+        var isDev = string.Equals(config.SapSupplierInvoiceEnvironment, "dev", StringComparison.OrdinalIgnoreCase);
+        var key = ("AP Goods Supplier Tax", group, code);
+        SapSupplierTaxProfile? profile = null;
         try
         {
-            var key = ("AP Goods Supplier Tax", group, code);
-            if (forPost || !cache.TryGetValue<SapSupplierTaxProfile>(key, out var profile))
+            if (forPost || !cache.TryGetValue(key, out profile))
             {
                 profile = await sapBp.FindSupplierTaxProfileAsync(code, group);
                 if (profile != null) cache.Set(key, profile, TimeSpan.FromMinutes(2));
             }
-            return profile is null ? new(Issue: $"SAP Vendor Master did not return supplier {code}. Check the matched vendor.")
-                : Export.GoodsInvoiceTax.Resolve(doc, party, profile);
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "[AP] SAP vendor tax lookup failed for {Vendor}", code);
-            return new(Issue: $"Could not check vendor {code} in SAP Vendor Master. Retry the check before sending.");
+            if (!isDev)
+                return new(Issue: $"Could not check vendor {code} in SAP Vendor Master. Retry the check before sending.");
         }
+        if (profile is not null) return Export.GoodsInvoiceTax.Resolve(doc, party, profile);
+        if (isDev)
+        {
+            // Keep the existing matched supplier and tax settings in DEV when enrichment is unavailable.
+            logger.LogWarning("[AP] SAP DEV vendor profile unavailable for {Vendor}; keeping the matched supplier and tax settings", code);
+            return new();
+        }
+        return new(Issue: $"SAP Vendor Master did not return supplier {code}. Check the matched vendor.");
     }
 
     [HttpGet("api/documents/{docId:int}/payload")]
@@ -2598,7 +2674,7 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
             doc["header"] = header;
             doc["lines"] = lines.OfType<Dictionary<string, object?>>().ToList();
         }
-        var (payloads, res) = await PayloadForAsync(doc, draft?.Get("manual") as Dictionary<string, object?>);
+        var (payloads, res) = await PayloadForAsync(doc, draft?.Get("manual") as Dictionary<string, object?>, selection: draft?.Get("selection") as Dictionary<string, object?>);
         // One payload stays one object, so the existing viewer is unchanged; a bundle that splits
         // into several supplier invoices shows them all.
         return Ok(new
@@ -2607,6 +2683,107 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
             pass = res.Get("pass"),
             errors = res["errors"],
         });
+    }
+
+    [HttpGet("api/documents/{docId:int}/supplier-invoice-payment")]
+    public async Task<IActionResult> ReadSupplierInvoicePayment(int docId)
+    {
+        var doc = await repo.GetDocumentAsync(docId);
+        if (doc.GetStr("module") != "AP")
+            throw new HttpApiException(400, "Payment readback only applies to supplier invoices.");
+
+        await using var conn = await GetDbAsync();
+        var posted = await conn.QueryAsync<PostedBefore>(
+            "SELECT PayloadJson, SapDocNo FROM ocr.PostLog WHERE DocId=@docId AND Module='AP' AND Success=1 AND ISNULL(SapDocNo,'')<>'' ORDER BY LogId DESC",
+            new { docId });
+        var payments = new List<object>();
+        foreach (var row in posted.DistinctBy(p => p.SapDocNo))
+        {
+            try
+            {
+                using var sent = JsonDocument.Parse(row.PayloadJson ?? "{}");
+                var reference = row.SapDocNo!.Split('/', 2, StringSplitOptions.TrimEntries);
+                var year = reference.Length == 2 ? reference[1] : JsonString(sent.RootElement, "_supplierInvoiceFiscalYear");
+                if (year.Length == 0)
+                {
+                    var postingDate = SapClient.SapDateIso(JsonString(sent.RootElement, "PostingDate"));
+                    if (postingDate.Length == 0) continue;
+                    year = postingDate[..4];
+                }
+
+                var (ok, body) = await sap.GetSupplierInvoiceAsync(reference[0], year);
+                if (!ok) continue;
+                using var response = JsonDocument.Parse(body);
+                var header = response.RootElement.TryGetProperty("d", out var d) ? d : response.RootElement;
+                if (JsonString(header, "SupplierInvoiceStatus") == "2" || JsonString(header, "ReverseDocument").Length > 0
+                    || (header.ValueKind == JsonValueKind.Object && header.TryGetProperty("SupplierInvoiceIsReversed", out var reversed)
+                        && reversed.ValueKind == JsonValueKind.True)) continue;
+                var dueDate = SapClient.SapDateIso(JsonString(header, "NetDueDate"));
+                var dueDates = dueDate.Length > 0 ? new[] { dueDate } :
+                    await sap.GetSupplierInvoiceDueDatesAsync(reference[0], year, JsonString(header, "CompanyCode"));
+                payments.Add(new
+                {
+                    supplierInvoice = reference[0],
+                    paymentTerms = JsonString(header, "PaymentTerms"),
+                    baselineDate = SapClient.SapDateIso(JsonString(header, "DueCalculationBaseDate")),
+                    dueDates,
+                });
+            }
+            catch (JsonException) { /* A bad log or response cannot confirm payment details. */ }
+        }
+        return Ok(new { payments });
+
+        static string JsonString(JsonElement element, string field) =>
+            element.ValueKind == JsonValueKind.Object && element.TryGetProperty(field, out var value)
+                && value.ValueKind is JsonValueKind.String or JsonValueKind.Number ? value.ToString().Trim() : "";
+    }
+
+    // GET /api/documents/123/sap-invoice-status
+    // The status SAP holds for each supplier invoice this document created: "A" = Parked (AP still has to
+    // post it), "5" = Posted, "2" = a deleted draft. Read live from SAP — a stored snapshot is out of date
+    // the moment AP posts. Fill Assignment/Text and Post Deferred VAT JV wait for every invoice to be
+    // Posted: before that the journal entry and the deferred VAT they work on do not exist yet.
+    // An invoice that is gone from SAP comes back as "DELETED" (deleted draft, or SAP no longer finds it)
+    // or "REVERSED" (posted, then cancelled): it no longer stands for the costs, so the document has to be
+    // reopened and sent again. An invoice SAP does not answer for is left out of the list (the page then
+    // leaves the buttons alone).
+    [HttpGet("api/documents/{docId:int}/sap-invoice-status")]
+    public async Task<IActionResult> ReadSapInvoiceStatus(int docId)
+    {
+        var doc = await repo.GetDocumentAsync(docId);
+        if (doc.GetStr("module") is not ("AP" or "II"))
+            throw new HttpApiException(400, "Invoice status readback only applies to supplier invoices.");
+
+        await using var conn = await GetDbAsync();
+        var posted = await conn.QueryAsync<PostedBefore>(
+            "SELECT PayloadJson, SapDocNo FROM ocr.PostLog WHERE DocId=@docId AND Module IN ('AP','II') AND Success=1 AND ISNULL(SapDocNo,'')<>'' ORDER BY LogId DESC",
+            new { docId });
+        var invoices = new List<object>();
+        foreach (var row in posted.DistinctBy(p => p.SapDocNo))
+        {
+            var reference = row.SapDocNo!.Split('/', 2, StringSplitOptions.TrimEntries);
+            var year = reference.Length == 2 ? reference[1] : "";
+            try
+            {
+                if (year.Length == 0)
+                {
+                    using var sent = JsonDocument.Parse(row.PayloadJson ?? "{}");
+                    if (sent.RootElement.ValueKind == JsonValueKind.Object)
+                    {
+                        if (sent.RootElement.TryGetProperty("_supplierInvoiceFiscalYear", out var fy) && fy.ValueKind == JsonValueKind.String)
+                            year = fy.GetString() ?? "";
+                        if (year.Length == 0 && sent.RootElement.TryGetProperty("PostingDate", out var pd) && pd.ValueKind == JsonValueKind.String
+                            && SapClient.SapDateIso(pd.GetString() ?? "") is { Length: >= 4 } iso)
+                            year = iso[..4];
+                    }
+                }
+                if (year.Length == 0) continue;
+                var status = await MgtOcr.Api.Services.SapInvoiceLiveStatus.ReadAsync(sap, reference[0], year);
+                if (!string.IsNullOrEmpty(status)) invoices.Add(new { sapDocNo = reference[0], status });
+            }
+            catch (JsonException) { /* A bad log or response cannot say what SAP holds. */ }
+        }
+        return Ok(new { invoices });
     }
 
     // GET /api/documents/123/sap-check
@@ -2826,20 +3003,55 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
     // already waiting in). The same checks as the direct send run first, so a document that cannot
     // be sent is refused here instead of waiting in line to fail.
     [HttpPost("api/documents/{docId:int}/post-queue")]
-    public async Task<IActionResult> EnqueuePost(int docId)
+    public Task<IActionResult> EnqueuePost(int docId, [FromBody] Dictionary<string, object?>? rawBody = null) =>
+        EnqueuePostCore(docId, rawBody, requireSelection: false);
+
+    [HttpPost("api/documents/{docId:int}/post-queue/selected-invoice")]
+    public Task<IActionResult> EnqueueSelectedInvoice(int docId, [FromBody] Dictionary<string, object?>? rawBody = null) =>
+        EnqueuePostCore(docId, rawBody, requireSelection: true);
+
+    private async Task<IActionResult> EnqueuePostCore(int docId, Dictionary<string, object?>? rawBody, bool requireSelection)
     {
+        var body = JsonBodyHelpers.Unwrap(rawBody ?? new());
+        var selection = ReadPostSelection(body, requireSelection);
         var doc = await repo.GetDocumentAsync(docId);
         if (doc.GetStr("status") == "POSTED") throw new HttpApiException(400, $"This document has already been posted to SAP ({doc.GetStr("sapDocNo")})");
         if (doc.GetStr("status") != "MAPPED" || doc.GetStr("mapStatus") != "PASS") throw new HttpApiException(400, "Mapping must pass before posting to SAP");
         var user = await currentUser.RequireAsync();
+        var context = JsonSerializer.SerializeToNode(user, new JsonSerializerOptions(JsonSerializerDefaults.Web))!.AsObject();
+        if (selection != null)
+        {
+            context["selection"] = JsonSerializer.SerializeToNode(selection);
+            context["requireSelection"] = true;
+        }
         var queueId = await postQueue.EnqueueAsync(docId, doc.GetStr("module"), user.AuditName,
-            JsonSerializer.Serialize(user, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            context.ToJsonString());
+        if (!await postQueue.MatchesSelectionAsync(queueId, context["selection"]?.ToJsonString()))
+            throw new HttpApiException(409, "This document already has a queued request with a different invoice selection.");
         return Ok(await postQueue.GetAsync(queueId));
+    }
+
+    private static Dictionary<string, object?>? ReadPostSelection(Dictionary<string, object?> body, bool required)
+    {
+        var value = body.Get("selection");
+        if (value == null && !required) return null;
+        if (value is not Dictionary<string, object?> selection
+            || string.IsNullOrWhiteSpace(selection.GetStr("vendor"))
+            || string.IsNullOrWhiteSpace(selection.GetStr("reference"))
+            || !decimal.TryParse(Convert.ToString(selection.Get("amount"), System.Globalization.CultureInfo.InvariantCulture),
+                System.Globalization.NumberStyles.Number,
+                System.Globalization.CultureInfo.InvariantCulture, out _))
+            throw new HttpApiException(400, "The selected invoice is missing or incomplete. Review the invoice and confirm again.");
+        return selection;
     }
 
     // GET /api/documents/{id}/post-queue — the latest queue row of this document (null when never queued).
     [HttpGet("api/documents/{docId:int}/post-queue")]
-    public async Task<IActionResult> PostQueueStatus(int docId) => Ok(await postQueue.LatestForDocAsync(docId));
+    public async Task<IActionResult> PostQueueStatus(int docId, [FromQuery] int? queueId = null)
+    {
+        var row = queueId.HasValue ? await postQueue.GetAsync(queueId.Value) : await postQueue.LatestForDocAsync(docId);
+        return Ok(row?.DocId == docId ? row : null);
+    }
 
     // GET /api/sap-post-queue — the whole queue: in process, pending in order, then the latest finished.
     [HttpGet("api/sap-post-queue")]
@@ -2859,13 +3071,16 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
     private async Task<IActionResult> PostDocumentCore(int docId, Dictionary<string, object?>? rawBody)
     {
         var body = JsonBodyHelpers.Unwrap(rawBody ?? new());
+        var selection = ReadPostSelection(body, body.Get("requireSelection") is true);
         var doc = await repo.GetDocumentAsync(docId);
         // Sales Orders are sent per SO Group + delivery date (post-so / Zoho); this single-payload
         // path would skip that and could race with it.
         if (doc.GetStr("module") == "SO") throw new HttpApiException(400, "Sales Orders are sent from Step 3 (one Sales Order per group), not from this endpoint");
         if (doc.GetStr("status") == "POSTED") throw new HttpApiException(400, $"This document has already been posted to SAP ({doc.GetStr("sapDocNo")})");
         if (doc.GetStr("status") != "MAPPED" || doc.GetStr("mapStatus") != "PASS") throw new HttpApiException(400, "Mapping must pass before posting to SAP");
-        var (payloads, res) = await PayloadForAsync(doc, forPost: true);
+        var (payloads, res) = await PayloadForAsync(doc, forPost: true, selection: selection);
+        if (selection != null && payloads.Count != 1)
+            throw new HttpApiException(400, "The selected invoice must produce exactly one SAP invoice.");
         if (res.Get("pass") is not true)
             throw new HttpApiException(400, $"Mapping has not passed — {((List<Dictionary<string, object?>>)res["errors"]!).Count} missing item(s)");
 
@@ -3046,7 +3261,7 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
             }
             // POSTED only when every supplier's invoice was taken: a partly posted bundle stays
             // open so the person can see it is not finished.
-            if (allOk)
+            if (allOk && !(res.Get("otherVendors") is string[] { Length: > 0 }))
             {
                 // AP/II can produce one SAP invoice per supplier, but Document.SapDocNo is a
                 // short single-document field. Keep the first SAP key there; every supplier's
@@ -3071,7 +3286,7 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
         }
         // Queue the source file for SharePoint (real posts only, not simulation). Best effort:
         // the post is already committed above. Waits in the queue until a target covers it.
-        if (allOk && !r.Simulated)
+        if (allOk && !(res.Get("otherVendors") is string[] { Length: > 0 }) && !r.Simulated)
         {
             try
             {

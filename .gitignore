@@ -18,6 +18,7 @@ _to_delete/
 tmp/
 /sql/*
 !/sql/49_gemini_usage.sql
+!/sql/report_ocr_cost_mgt_glc_ap_so.sql
 /Claude outputs
 
 # Real API keys live here and must never be committed — GitHub push protection

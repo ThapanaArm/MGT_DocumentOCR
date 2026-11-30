@@ -44,7 +44,11 @@ public record SapPoCondition(
     decimal Amount,
     string AmountCurrency,
     bool IsGroupCondition,
-    bool IsForAccrual);
+    bool IsForAccrual,
+    string Step = "",
+    string Counter = "",
+    string Supplier = "",
+    bool IsInactive = false);
 
 /// <summary>The purchase order's own header — who it is for and which company placed it.
 ///
@@ -58,7 +62,8 @@ public record SapPurchaseOrderHead(
     string SupplierName,
     string CompanyCode,
     string PurchasingOrganization,
-    string Currency);
+    string Currency,
+    string PaymentTerms = "");
 
 /// <summary>Read-only lookup of a purchase order's items — API_PURCHASEORDER_PROCESS_SRV.
 ///
@@ -200,7 +205,8 @@ public class SapPurchaseOrderClient(AppConfig config, HttpClient httpClient)
                 GetString(el, "SupplierName") ?? "",
                 GetString(el, "CompanyCode") ?? "",
                 GetString(el, "PurchasingOrganization") ?? "",
-                GetString(el, "DocumentCurrency") ?? "");
+                GetString(el, "DocumentCurrency") ?? "",
+                GetString(el, "PaymentTerms") ?? "");
         }
         catch
         {
@@ -232,7 +238,11 @@ public class SapPurchaseOrderClient(AppConfig config, HttpClient httpClient)
                 GetDecimal(el, "ConditionAmount"),
                 GetString(el, "TransactionCurrency") ?? "",
                 IsFlag(el, "IsGroupCondition"),
-                IsFlag(el, "IsRelevantForAccrual")));
+                IsFlag(el, "IsRelevantForAccrual"),
+                GetString(el, "PricingProcedureStep") ?? "",
+                GetString(el, "PricingProcedureCounter") ?? "",
+                GetString(el, "FreightSupplier") ?? GetString(el, "ConditionSupplier") ?? GetString(el, "Supplier") ?? "",
+                !string.IsNullOrWhiteSpace(GetString(el, "ConditionInactiveReason"))));
         }
         return result;
     }

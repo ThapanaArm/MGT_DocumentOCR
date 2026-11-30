@@ -38,8 +38,9 @@ type Payload = Record<string, any>;
 const listOf = (v: unknown): Payload[] =>
   Array.isArray(v) ? (v as Payload[]) : Array.isArray((v as any)?.results) ? (v as any).results : [];
 
-const COND: Record<string, string> = {
-  ZFRE: 'Freight', ZLH1: 'Local Handling', ZINS: 'Insurance', ZFE2: 'Fee', ZIM1: 'Import Tax', ZOVS: 'Oversea',
+export const SAP_DELIVERY_COST_LABELS: Record<string, string> = {
+  ZFRE: 'Freight', ZLH1: 'Local Handling', ZINS: 'Insurance', ZFE2: 'Fee', ZIM1: 'Import Tax', ZOVS: 'Overseas',
+  ZED1: 'Excise Duty', ZOTH: 'Other',
 };
 
 /** The documents as the screen sees them — GLC (AP, 2026-11-18): ONE SAP document per supplier
@@ -148,7 +149,7 @@ function payloadTabs(docs: Payload[]): SapDocTab[] {
     return {
       key: `p${i}`,
       vendor: String(p.InvoicingParty ?? ''),
-      costs: conds.length ? conds.map((c) => COND[c] ?? c) : po.length ? ['Goods'] : [],
+      costs: conds.length ? conds.map((c) => SAP_DELIVERY_COST_LABELS[c] ?? c) : po.length ? ['Goods'] : [],
       amount: p.InvoiceGrossAmount,
       currency: String(p.DocumentCurrency ?? ''),
       reference: String(p.SupplierInvoiceIDByInvcgParty ?? ''),

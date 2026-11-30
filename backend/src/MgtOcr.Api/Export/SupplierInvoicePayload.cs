@@ -489,7 +489,7 @@ public static class SupplierInvoicePayload
             var merged = new List<object>();
             foreach (var grp in purOrdRef.Cast<Dictionary<string, object?>>()
                          .GroupBy(r => r.Get("_deliveryCost") is true
-                             ? $"{r.GetStr("PurchaseOrder")}|{r.GetStr("PurchaseOrderItem")}|{r.GetStr("SuplrInvcDeliveryCostCndnType")}|{r.GetStr("FreightSupplier")}"
+                             ? $"{r.GetStr("PurchaseOrder")}|{r.GetStr("PurchaseOrderItem")}|{r.GetStr("SuplrInvcDeliveryCostCndnType")}|{r.GetStr("FreightSupplier")}|{r.GetStr("SuplrInvcDeliveryCostCndnStep")}|{r.GetStr("SuplrInvcDeliveryCostCndnCount")}"
                              : Guid.NewGuid().ToString()))
             {
                 var first = new Dictionary<string, object?>(grp.First());
@@ -501,8 +501,7 @@ public static class SupplierInvoicePayload
                         first["SupplierInvoiceItemAmount"] = F2(Math.Round(grp.Sum(r => Num(r.Get("SupplierInvoiceItemAmount"))), 2));
                         if (grp.All(r => r.Get("QuantityInPurchaseOrderUnit") != null))
                             first["QuantityInPurchaseOrderUnit"] = F3(Math.Round(grp.Sum(r => Num(r.Get("QuantityInPurchaseOrderUnit"))), 3));
-                        first["SuplrInvcDeliveryCostCndnStep"] = null;
-                        first["SuplrInvcDeliveryCostCndnCount"] = null;
+
                     }
                 }
                 merged.Add(first);
@@ -522,7 +521,7 @@ public static class SupplierInvoicePayload
                 if (accrued > 0 && Math.Abs(diff) > AccrualVarianceTolerance)
                     line["_accrualUnknown"] =
                         $"{line.GetStr("SuplrInvcDeliveryCostCndnType")} PO {line.GetStr("PurchaseOrder")}/{line.GetStr("PurchaseOrderItem")} "
-                        + $"ค้างไว้ {F2(accrued)} แต่ใบเรียกเก็บ {F2(amount)} (ต่าง {F2(-diff)}) — ส่วนต่างจะเข้าต้นทุนสินค้า (Stock in Trade) "
+                        + $"ยอดประมาณการจาก PO {F2(accrued)} แต่ใบเรียกเก็บ {F2(amount)} {line.GetStr("DocumentCurrency")} (ต่าง {F2(-diff)}) — ส่วนต่างจะเข้าต้นทุนสินค้า (Stock in Trade) "
                         + "ตรวจยอด condition ใน PO ก่อน Post";
                 if (accrued <= 0 || diff == 0 || Math.Abs(diff) > AccrualVarianceTolerance) continue;
                 line["SupplierInvoiceItemAmount"] = F2(accrued);
@@ -685,6 +684,10 @@ public static class SupplierInvoicePayload
                 ?? (ins.Count == 1 ? ins[0] : null);
             if (hit != null) customsFeeRef = DocNoKey(hit.GetStr("docNo"));
         }
+        if (vendor.Length > 0 && SapImportSupplierInvoiceExcel.GlRowsFor(doc).Any(g => !Mine(g)
+            && string.Equals(headerText, g.GetStr("itemText").Trim(), StringComparison.OrdinalIgnoreCase)))
+            headerText = Or(firstGl?.GetStr("itemText").Trim() ?? "", myCosts.FirstOrDefault().GetStr("desc"));
+
         var supplierRef = manualRef.Length > 0 ? manualRef
             : customsFeeRef.Length > 0 ? customsFeeRef
             : isPoKeyed && poRef.Length > 0 ? GoodsReference(header, poRef) : Or(vendor.Length > 0 ? DocNoKey(InvoiceNoOf(taxRows)) : "",
@@ -772,8 +775,13 @@ public static class SupplierInvoicePayload
         // from purchase order", so the key from the vendor master (ocr.Vendor.PaymentTerms) is
         // sent when we have one. Only ever the SAP KEY: the words on the paper ("60 Days After
         // B/L Date") are not a key and SAP would reject them.
-        var terms = Or(header.GetStr("paymentTermsCode").Trim(), paymentTerms.Trim());
-        if (terms.Length is > 0 and <= 4) payload["PaymentTerms"] = terms;
+        static string TermKey(string value)
+        {
+            var key = value.Trim().ToUpperInvariant();
+            return System.Text.RegularExpressions.Regex.IsMatch(key, @"^[A-Z0-9]{1,4}$") ? key : "";
+        }
+        var terms = Or(TermKey(header.GetStr("paymentTermsCode")), TermKey(paymentTerms));
+        if (terms.Length > 0) payload["PaymentTerms"] = terms;
 
         // Payment tab (KUT-FI-AP-201 p.37) — sent only when the document has them; otherwise SAP
         // takes them from the supplier master, as before.
@@ -1379,7 +1387,7 @@ public static class SupplierInvoicePayload
         // Empty when the PO could not be read; then only lines the person completed by hand go out.
         var poConds = (poItems ?? [])
             .SelectMany(i => i.Conditions.Select(c => (Item: i.Item, Cond: c)))
-            .Where(x => x.Cond.ConditionType.Trim().Length > 0)
+            .Where(x => x.Cond.ConditionType.Trim().Length > 0 && !x.Cond.IsInactive)
             .ToList();
 
         // A PO condition can be present on an item before any goods have arrived. SAP will reject
@@ -1402,6 +1410,10 @@ public static class SupplierInvoicePayload
         static bool GrReversal(System.Text.Json.JsonElement row) =>
             string.Equals(GrString(row, "DebitCreditCode"), "H", StringComparison.OrdinalIgnoreCase)
             || GrString(row, "GoodsMovementType") is "102" or "122" or "162";
+        static bool SameKey(string a, string b) =>
+            string.Equals(ItemKey(a), ItemKey(b), StringComparison.OrdinalIgnoreCase);
+        bool MatchesSupplier(SapPoCondition condition) =>
+            condition.Supplier.Trim().Length == 0 || SameKey(condition.Supplier, invoicingParty);
         var receivedItems = (goodsReceiptItems ?? [])
             .Where(row => !string.IsNullOrWhiteSpace(GrString(row, "PurchaseOrderItem")))
             .GroupBy(row => ItemKey(GrString(row, "PurchaseOrderItem")!))
@@ -1437,8 +1449,11 @@ public static class SupplierInvoicePayload
                 // Same rule as the screen's "Assign all": the PO condition whose amount the line
                 // bills exactly, and only when exactly one condition type answers.
                 var hits = poConds
-                    .Where(x => Math.Abs((double)x.Cond.Amount - amount) <= 0.01
-                             || Math.Abs((double)x.Cond.RateValue - amount) <= 0.01)
+                    .Where(x => MatchesSupplier(x.Cond)
+                        && ((string.Equals(x.Cond.AmountCurrency.Trim(), headerCurrency, StringComparison.OrdinalIgnoreCase)
+                             && Math.Abs((double)x.Cond.Amount - amount) <= 0.01)
+                         || (string.Equals(x.Cond.RateCurrency.Trim(), headerCurrency, StringComparison.OrdinalIgnoreCase)
+                             && Math.Abs((double)x.Cond.RateValue - amount) <= 0.01)))
                     .Select(x => x.Cond.ConditionType.Trim())
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
@@ -1483,12 +1498,12 @@ public static class SupplierInvoicePayload
         // goes to the largest share so the lines still add up to the invoice exactly.
         var rows = new List<(string PoItem, string Cond, string Step, string Count, string Vendor,
             string TaxCode, string Text, double Amount)>();
-        var groups = charges.GroupBy(c => (c.Cond, c.PoItem, c.Vendor, c.TaxCode))
+        var groups = charges.GroupBy(c => (c.Cond, c.PoItem, c.Vendor, c.TaxCode, c.Step, c.Count))
             .Select(g => (Key: g.Key,
                           Total: Math.Round(g.Sum(c => c.Amount), 2),
                           Text: string.Join(", ", g.Select(c => c.Desc).Where(d => d.Length > 0).Distinct()),
-                          Step: g.Count() == 1 ? g.First().Step : "",
-                          Count: g.Count() == 1 ? g.First().Count : ""))
+                          Step: g.Key.Step,
+                          Count: g.Key.Count))
             .ToList();
 
         // Lines where the person chose the PO item themselves go exactly there.
@@ -1517,7 +1532,8 @@ public static class SupplierInvoicePayload
             var condText = string.Join(", ", condGroups.Select(g => g.Text).Where(t => t.Length > 0));
 
             var matchingConditions = poConds
-                .Where(x => string.Equals(x.Cond.ConditionType.Trim(), cond, StringComparison.OrdinalIgnoreCase))
+                .Where(x => string.Equals(x.Cond.ConditionType.Trim(), cond, StringComparison.OrdinalIgnoreCase)
+                    && MatchesSupplier(x.Cond))
                 .ToList();
             var conditionHolders = matchingConditions
                 .Where(x => x.Cond.Amount != 0)
@@ -1628,43 +1644,27 @@ public static class SupplierInvoicePayload
         bool Differs(string? cur) =>
             !string.IsNullOrWhiteSpace(cur) && !string.Equals(cur.Trim(), headerCurrency, StringComparison.OrdinalIgnoreCase);
         IEnumerable<SapPoCondition> CondsOf(SapPurchaseOrderItem pi, string cond) =>
-            pi.Conditions.Where(c => string.Equals(c.ConditionType.Trim(), cond, StringComparison.OrdinalIgnoreCase));
+            pi.Conditions.Where(c => string.Equals(c.ConditionType.Trim(), cond, StringComparison.OrdinalIgnoreCase)
+                && MatchesSupplier(c) && !c.IsInactive && c.Amount != 0);
         // Was the CONDITION itself typed in a foreign currency (ZFE2 5.96 USD), or in THB on a USD
         // purchase order (ZLH1 17,437.88 THB)? Only the first is converted at the GR's rate; the
         // second accrues the THB that was typed, whatever the rates.
-        bool TypedForeign(SapPurchaseOrderItem pi, string cond) => CondsOf(pi, cond).Any(c => Differs(c.RateCurrency));
-        double AccruedInDocCurrency(string item, string cond)
+        double InInvoiceCurrency(SapPurchaseOrderItem pi, SapPoCondition condition)
         {
-            if (!poItemByKey.TryGetValue(ItemKey(item), out var pi)) return 0;
-            var amt = (double)CondsOf(pi, cond).Sum(c => Math.Abs(c.Amount));
-            var cur = pi.Conditions.Select(c => c.AmountCurrency).FirstOrDefault(c => !string.IsNullOrWhiteSpace(c)) ?? pi.Currency;
-            if (Differs(cur))
-            {
-                var rate = TypedForeign(pi, cond)
-                    ? GrRateFor(item) ?? (pi.ExchangeRate > 0 ? (double)pi.ExchangeRate : 0)
-                    : (pi.ExchangeRate > 0 ? (double)pi.ExchangeRate : 0);
-                amt *= rate;
-            }
-            return amt;
-        }
-        // Known to the satang: a condition typed in THB, or one typed in a foreign currency whose
-        // GR rate could be worked out. Otherwise (API_MATERIAL_DOCUMENT_SRV sends no goods amount
-        // on this tenant) the line keeps the invoice's own amount and the person is told.
-        // PO 2230000061 settled it: purchasing types the condition in USD at the PO's own rate
-        // (ZLH1 13,766.24 THB / 33.5086 = 410.83 USD), and the goods receipt accrues it back at that
-        // same rate — PRD's Fee 5.97 USD × 33.5086 = 200.04, exactly the BzWE. So the PO's rate is
-        // the accrual's rate. A gap that is more than rounding means the PO holds a different
-        // figure (ZFE2 typed 5.70 for 5.97 → 191.00 against a 200.00 receipt): reported, not hidden.
-        bool AccrualIsExact(string item, string cond) => poItemByKey.ContainsKey(ItemKey(item));
-        // The service does not say reliably which currency ConditionAmount is in for a condition
-        // typed in THB on a USD order, so both readings are tried — as it stands and converted at
-        // the PO's rate — and the one nearer the invoice line is taken.
-        double AccrualNear(string item, string cond, double invoiceAmount)
-        {
-            var converted = Math.Round(AccruedInDocCurrency(item, cond), 2);
-            if (!poItemByKey.TryGetValue(ItemKey(item), out var pi)) return converted;
-            var raw = Math.Round((double)CondsOf(pi, cond).Sum(c => Math.Abs(c.Amount)), 2);
-            return Math.Abs(raw - invoiceAmount) < Math.Abs(converted - invoiceAmount) ? raw : converted;
+            var currency = Or(condition.AmountCurrency.Trim(), pi.Currency.Trim());
+            if (currency.Length == 0) return 0;
+            var amount = (double)Math.Abs(condition.Amount);
+            if (!Differs(currency)) return amount;
+
+            // SAP reports ConditionAmount in the PO currency. RateValue can be a
+            // group condition for the full PO, so it cannot replace the item amount.
+            if (!headerCurrency.Equals("THB", StringComparison.OrdinalIgnoreCase)
+                || !currency.Equals(pi.Currency.Trim(), StringComparison.OrdinalIgnoreCase))
+                return 0;
+
+            var poRate = (double)pi.ExchangeRate;
+            var rate = Differs(condition.RateCurrency) ? GrRateFor(pi.Item) ?? poRate : poRate;
+            return rate > 0 ? amount * rate : 0;
         }
         var qtyOf = new Dictionary<(string, string, string, string), double>();
         foreach (var byItemCond in rows.GroupBy(r => (Item: ItemKey(r.PoItem), Cond: r.Cond.ToUpperInvariant())))
@@ -1674,7 +1674,6 @@ public static class SupplierInvoicePayload
                 .Select(g => (g.Key, Amount: g.Sum(x => x.Amount))).ToList();
             var docTotal = parts.Sum(l => l.Amount);
             if (docTotal <= 0) continue;
-            var accrued = AccruedInDocCurrency(byItemCond.Key.Item, byItemCond.Key.Cond);
             // Always the received quantity, all of it: a shipping invoice settles the condition in
             // full, which is how Accounting posts it (PRD 5105604004: ZINS on 10,146 + 3,382 + 1,600
             // KG, the whole GR). Scaling it by amount ÷ accrual trusted an accrual worked out from
@@ -1695,9 +1694,25 @@ public static class SupplierInvoicePayload
         var no = startNo;
         foreach (var r in rows.GroupBy(r => (r.PoItem, r.Cond, r.Vendor, r.TaxCode)))
         {
-            var first = r.First();
-            var single = r.Count() == 1;
             var amount = Math.Round(r.Sum(x => x.Amount), 2);
+            var itemMatches = poItemByKey.TryGetValue(ItemKey(r.Key.PoItem), out var pricedItem)
+                ? CondsOf(pricedItem, r.Key.Cond).ToList() : [];
+            var selectors = r.Select(x => (x.Step, x.Count))
+                .Where(key => key.Step.Length > 0 || key.Count.Length > 0).Distinct().ToArray();
+            var matches = itemMatches.Where(c => selectors.All(key =>
+                (key.Step.Length == 0 || SameKey(key.Step, c.Step))
+                && (key.Count.Length == 0 || SameKey(key.Count, c.Counter)))).ToList();
+            if (matches.Count != 1)
+                throw new MgtOcr.Core.HttpApiException(400,
+                    $"PO {poRef} item {r.Key.PoItem}: expected one {r.Key.Cond} delivery-cost condition for supplier {invoicingParty}, found {matches.Count}. Check the PO item, condition supplier and pricing step/counter in SAP.");
+            var condition = matches[0];
+            // Prefer the exact pricing element returned for this item, even for a unique type.
+            var usePricingKey = !string.IsNullOrWhiteSpace(condition.Step)
+                && !string.IsNullOrWhiteSpace(condition.Counter);
+            if (!usePricingKey && pricedItem!.Conditions.Count(c => !c.IsInactive && c.Amount != 0
+                && string.Equals(c.ConditionType.Trim(), r.Key.Cond, StringComparison.OrdinalIgnoreCase)) > 1)
+                throw new MgtOcr.Core.HttpApiException(400,
+                    $"PO {poRef} item {r.Key.PoItem}: SAP did not return the full pricing step/counter for {r.Key.Cond}.");
             var hasQty = qtyOf.TryGetValue(r.Key, out var lineQty) && lineQty > 0;
             var unit = poItemByKey.TryGetValue(ItemKey(r.Key.PoItem), out var poIt) ? poIt.Unit : "";
             var text = string.Join(", ", r.Select(x => x.Text).Where(t => t.Length > 0).Distinct());
@@ -1711,17 +1726,11 @@ public static class SupplierInvoicePayload
                 ["SuplrInvcDeliveryCostCndnType"] = r.Key.Cond,
                 ["QuantityInPurchaseOrderUnit"] = hasQty && unit.Length > 0 ? F3(lineQty) : null,
                 ["PurchaseOrderQuantityUnit"] = hasQty && unit.Length > 0 ? unit : null,
-                // A condition entered more than once on the same PO item is told apart by its
-                // step and counter. Sent only when the person typed them for a single line — on a
-                // PO with one condition of each type per item SAP finds it from the type alone.
-                ["SuplrInvcDeliveryCostCndnStep"] = single && first.Step.Length > 0 ? first.Step : null,
-                ["SuplrInvcDeliveryCostCndnCount"] = single && first.Count.Length > 0 ? first.Count : null,
-                // The supplier the condition names on the purchase order. Omitted when it is the
-                // one being invoiced, which is the ordinary case — SAP then uses the document's
-                // own invoicing party.
-                ["FreightSupplier"] = r.Key.Vendor.Length > 0
-                    && !string.Equals(r.Key.Vendor, invoicingParty.Trim(), StringComparison.OrdinalIgnoreCase)
-                        ? r.Key.Vendor : null,
+                // Identify the matched PO pricing element using SAP's step and counter.
+                ["SuplrInvcDeliveryCostCndnStep"] = usePricingKey ? condition.Step.Trim() : null,
+                ["SuplrInvcDeliveryCostCndnCount"] = usePricingKey ? condition.Counter.Trim() : null,
+                // Include the supplier when SAP returned it on the pricing element.
+                ["FreightSupplier"] = condition.Supplier.Trim() is { Length: > 0 } supplier ? supplier : null,
                 ["TaxCode"] = r.Key.TaxCode,
                 // The payables line's text, not the form's cost descriptions — Accounting's lines
                 // carry one text for the whole invoice.
@@ -1732,11 +1741,8 @@ public static class SupplierInvoicePayload
                 // carries the payables text followed by what the cost is.
                 ["SupplierInvoiceItemText"] = Cut(DistinctText(itemText, text, "DELIVERY COST"), 50),
                 ["_deliveryCost"] = true,
-                // What the goods receipt accrued for this item + condition, in document currency.
-                ["_accrued"] = AccrualIsExact(r.Key.PoItem, r.Key.Cond) ? F2(AccrualNear(r.Key.PoItem, r.Key.Cond, amount)) : "0",
-                // A condition the PO holds in a foreign currency whose THB accrual could not be read:
-                // AP has to set the line to the PO history's BzWE before posting.
-
+                // Estimate from the matched PO pricing element, in invoice currency.
+                ["_accrued"] = pricedItem is null ? "0" : F2(InInvoiceCurrency(pricedItem, condition)),
             });
         }
 

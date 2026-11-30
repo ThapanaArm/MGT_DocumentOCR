@@ -5,6 +5,7 @@ using MgtOcr.Core;
 using MgtOcr.Core.Auth;
 using MgtOcr.Core.Config;
 using MgtOcr.Core.Json;
+using MgtOcr.Api.Services;
 using MgtOcr.Data;
 using MgtOcr.Sap;
 using Microsoft.AspNetCore.Mvc;
@@ -21,6 +22,7 @@ namespace MgtOcr.Api.Controllers;
 //
 //   POST /api/reconcile/run                      every PO named on an AP document (optionally ?days=30)
 //   POST /api/reconcile/purchase-order/{po}      one PO
+//   GET  /api/reconcile/purchase-order/{po}/summary?docId=   shipping rows of one document's latest snapshot, by condition
 [ApiController]
 [Route("api/reconcile")]
 public class ReconciliationController(Db db, SapPurchaseOrderClient sapPo, SapClient sap, AppConfig config,
@@ -141,6 +143,93 @@ public class ReconciliationController(Db db, SapPurchaseOrderClient sapPo, SapCl
 
     public record ReconResult(string PurchaseOrder, int GoodsRows, int ShippingRows,
         int GoodsNotMatching, int ShippingNotMatching, List<string> Warnings);
+
+    /// <summary>One line of the shipping summary: a delivery-cost condition on one SAP supplier
+    /// invoice, with that invoice's status in SAP ("A" = Parked, waiting for AP to post it; "5" = Posted).</summary>
+    public sealed class ShippingSummaryRow
+    {
+        public string ConditionType { get; set; } = "";
+        public string ConditionName { get; set; } = "";
+        public int RowCount { get; set; }
+        public string? SupplierInvoice { get; set; }
+        public string? SupplierInvoiceYear { get; set; }
+        public string? SupplierInvoiceStatus { get; set; }
+    }
+
+    public record PoReconSummaryResult(string PurchaseOrder, int? DocId, List<ShippingSummaryRow> Shipping);
+
+    /// <summary>The newest shipping snapshot of one document, counted per condition (Local Handling /
+    /// Fee / Excise Duty …) and per SAP supplier invoice, so the page can keep showing "51 shipping rows"
+    /// and which SAP invoice each condition sits on — the POST above only returns the totals once, in a
+    /// toast. The *Latest view keeps the newest rows per document, so two documents of one PO each have
+    /// their own set: filter on docId, or the older document's rows (no SAP invoice yet) are counted too.
+    /// Only rows SAP holds an invoice for are returned. The status is read from SAP while the card loads
+    /// ("A" Parked, "5" Posted, "DELETED", "REVERSED"), not taken from the snapshot, so a draft AP deleted or
+    /// an invoice AP posted shows at once.</summary>
+    [HttpGet("purchase-order/{purchaseOrder}/summary")]
+    public async Task<IActionResult> Summary(string purchaseOrder, [FromQuery] int? docId = null)
+    {
+        await currentUser.RequireAsync();
+        var po = (purchaseOrder ?? "").Trim();
+        if (po.Length == 0) return BadRequest(new { detail = "Provide a purchase order number" });
+        var env = config.SapSupplierInvoiceEnvironment;
+
+        await using var conn = await db.OpenAsync();
+        const string yearCol = ", SupplierInvoiceYear = NULLIF(CAST(SupplierInvoiceYear AS nvarchar(8)), '')";
+        const string yearGrp = ", NULLIF(CAST(SupplierInvoiceYear AS nvarchar(8)), '')";
+        async Task<List<ShippingSummaryRow>> ReadAsync(bool withYear) => (await conn.QueryAsync<ShippingSummaryRow>(
+            """
+            SELECT ConditionType    = ISNULL(ConditionType, ''),
+                   ConditionName    = ISNULL(ConditionName, ''),
+                   [RowCount]       = COUNT(*),
+                   SupplierInvoice  = NULLIF(CAST(SupplierInvoice AS nvarchar(30)), ''),
+                   SupplierInvoiceStatus = NULLIF(CAST(SupplierInvoiceStatus AS nvarchar(30)), '')
+            """ + (withYear ? yearCol : "") + """
+
+            FROM ocr.vw_ShippingReconciliationLatest
+            WHERE PONumber = @po AND SapEnvironment = @env AND (@docId IS NULL OR DocId = @docId)
+              AND NULLIF(CAST(SupplierInvoice AS nvarchar(30)), '') IS NOT NULL
+            GROUP BY ISNULL(ConditionType, ''), ISNULL(ConditionName, ''),
+                     NULLIF(CAST(SupplierInvoice AS nvarchar(30)), ''),
+                     NULLIF(CAST(SupplierInvoiceStatus AS nvarchar(30)), '')
+            """ + (withYear ? yearGrp : "") + """
+
+            ORDER BY 1, 4
+            """, new { po, env, docId })).ToList();
+
+        List<ShippingSummaryRow> shipping;
+        try { shipping = await ReadAsync(true); }
+        catch (System.Data.Common.DbException ex)
+        {
+            // The view carries no SupplierInvoiceYear: the counts still work, only the live SAP check below is skipped.
+            logger.LogWarning(ex, "[RECON] summary for {Po}: reading without SupplierInvoiceYear", po);
+            shipping = await ReadAsync(false);
+        }
+
+        // The snapshot is only as new as the last send or refresh: an invoice AP has posted since, or deleted
+        // in SAP, still reads "Parked" in it. Ask SAP about each invoice the card shows and let its answer win;
+        // where SAP does not answer, the snapshot's status stands.
+        var toCheck = shipping
+            .Where(r => !string.IsNullOrEmpty(r.SupplierInvoice) && !string.IsNullOrEmpty(r.SupplierInvoiceYear))
+            .Select(r => (No: r.SupplierInvoice!, Year: r.SupplierInvoiceYear!))
+            .Distinct().ToList();
+        var live = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (no, year) in toCheck)
+        {
+            try
+            {
+                if (await SapInvoiceLiveStatus.ReadAsync(sap, no, year) is { Length: > 0 } status) live[no + "/" + year] = status;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "[RECON] live status of {Inv}/{Year} not read", no, year);
+            }
+        }
+        foreach (var r in shipping)
+            if (live.TryGetValue(r.SupplierInvoice + "/" + r.SupplierInvoiceYear, out var s)) r.SupplierInvoiceStatus = s;
+
+        return Ok(new PoReconSummaryResult(po, docId, shipping));
+    }
 
     private async Task<ReconResult> ReconcilePoAsync(string po, int? docId, string user)
     {

@@ -40,6 +40,7 @@ export interface DocModel {
   partnerCode?: string;
   sapDocNo?: string;
   sapDocNos?: string[];
+  sapInvoices?: SapInvoiceSubmission[];
   /** Vendor codes the server swaps when it sends (dev tenant only): code on the document -> code sent to SAP. */
   sapVendorMap?: Record<string, string>;
   /** Deferred VAT JVs posted from this document: one per tax invoice. */
@@ -156,9 +157,10 @@ export const learnMaterial = (
 export const getPayload = (id: number) =>
   api.get<{ payload: Record<string, any> }>('/api/documents/' + id + '/payload');
 
-export const previewDraftPayload = (id: number, draft: DocumentDraft, manual: unknown) =>
+export interface InvoiceSelection { vendor: string; reference: string; amount: number }
+export const previewDraftPayload = (id: number, draft: DocumentDraft, manual: unknown, selection?: InvoiceSelection) =>
   api.post<{ payload: Record<string, any>; errors?: unknown }>('/api/documents/' + id + '/payload', {
-    header: draft.header, lines: draft.lines, manual,
+    header: draft.header, lines: draft.lines, manual, selection,
   });
 
 /* The post endpoint answers 200 even when SAP REFUSED the document: the attempt is logged either
@@ -193,21 +195,24 @@ export interface SapPostQueueStatus {
   position: number;
 }
 
-export const enqueueSapPost = (id: number) =>
-  api.post<SapPostQueueStatus>('/api/documents/' + id + '/post-queue', {});
-export const getSapPostQueue = (id: number) =>
-  api.get<SapPostQueueStatus | null>('/api/documents/' + id + '/post-queue');
+export const enqueueSapPost = (id: number, selection?: InvoiceSelection) =>
+  api.post<SapPostQueueStatus>(
+    '/api/documents/' + id + (selection ? '/post-queue/selected-invoice' : '/post-queue'),
+    { selection },
+  );
+export const getSapPostQueue = (id: number, queueId?: number) =>
+  api.get<SapPostQueueStatus | null>('/api/documents/' + id + '/post-queue' + (queueId ? '?queueId=' + queueId : ''));
 export const listSapPostQueue = (top = 50) =>
   api.get<SapPostQueueStatus[]>('/api/sap-post-queue?top=' + top);
 
 /* Same answer as postToSap, but through the queue: waits its turn, then reads what the worker got
    back from SAP. onWait is told the position while the document is still waiting. */
-export async function postToSapQueued(id: number, onWait?: (s: SapPostQueueStatus) => void) {
-  let s = await enqueueSapPost(id);
+export async function postToSapQueued(id: number, onWait?: (s: SapPostQueueStatus) => void, selection?: InvoiceSelection) {
+  let s = await enqueueSapPost(id, selection);
   while (s.status === 1 || s.status === 0) {
     onWait?.(s);
     await new Promise((resolve) => setTimeout(resolve, 2000));
-    const next = await getSapPostQueue(id);
+    const next = await getSapPostQueue(id, s.queueId);
     if (!next) break;
     s = next;
   }
@@ -224,6 +229,17 @@ export async function postToSapQueued(id: number, onWait?: (s: SapPostQueueStatu
   };
 }
 
+export interface SapInvoiceSubmission {
+  sapDocNo: string;
+  vendor: string;
+  reference: string;
+  amount: string;
+  currency: string;
+  parked: boolean;
+  conditions: string[];
+  hasGoodsItems: boolean;
+}
+
 export interface PurchaseOrderReconciliationResult {
   purchaseOrder: string;
   goodsRows: number;
@@ -238,6 +254,40 @@ export const reconcilePurchaseOrder = (po: string, docId: number) =>
   api.post<PurchaseOrderReconciliationResult>(
     `/api/reconcile/purchase-order/${encodeURIComponent(po)}?docId=${docId}`,
   );
+
+/** One condition (Local Handling / Fee / Excise Duty …) on one SAP supplier invoice, from the newest
+ *  shipping snapshot of a document. Only rows SAP holds an invoice for are returned.
+ *  supplierInvoiceStatus is read from SAP while the card loads: "A" = Parked (AP still has to post it),
+ *  "5" = Posted, "DELETED" = deleted draft / no longer in SAP, "REVERSED" = posted then cancelled; when SAP
+ *  did not answer it is the snapshot's own code. */
+export interface PoReconShippingRow {
+  conditionType: string;
+  conditionName: string;
+  rowCount: number;
+  supplierInvoice: string | null;
+  supplierInvoiceStatus: string | null;
+}
+
+export interface PoReconSummary {
+  purchaseOrder: string;
+  docId: number | null;
+  shipping: PoReconShippingRow[];
+}
+
+/** The shipping rows of a document's newest PO reconciliation snapshot, per condition and SAP invoice. */
+export const getPurchaseOrderReconciliationSummary = (po: string, docId: number) =>
+  api.get<PoReconSummary>(`/api/reconcile/purchase-order/${encodeURIComponent(po)}/summary?docId=${docId}`);
+
+/** What SAP holds for one supplier invoice this document created: "A" = Parked (AP still has to post
+ *  it), "5" = Posted, "DELETED" = deleted draft / no longer in SAP, "REVERSED" = posted then cancelled
+ *  (both: Reopen and send again). Read live; an invoice SAP did not answer for is missing from the list. */
+export interface SapInvoiceStatusRow {
+  sapDocNo: string;
+  status: string;
+}
+
+export const getSapInvoiceStatus = (docId: number) =>
+  api.get<{ invoices: SapInvoiceStatusRow[] }>(`/api/documents/${docId}/sap-invoice-status`);
 
 export interface PurchaseOrderReconciliationBatchResult {
   purchaseOrders: number;
@@ -430,3 +480,13 @@ export const listDocumentsPaged = (params: {
 
 export const deleteDocument = (id: number, user: string) =>
   api.del('/api/documents/' + id + '?user=' + encodeURIComponent(user));
+
+export type SupplierInvoicePaymentReadback = {
+  supplierInvoice: string;
+  paymentTerms: string;
+  baselineDate: string;
+  dueDates: string[];
+};
+
+export const getSupplierInvoicePayment = (id: number) =>
+  api.get<{ payments: SupplierInvoicePaymentReadback[] }>(`/api/documents/${id}/supplier-invoice-payment`);
