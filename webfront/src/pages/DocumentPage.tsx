@@ -3679,7 +3679,7 @@ export default function DocumentPage() {
     ...(miroGoods && !grLocked ? { postingDate: checkedGr?.date ?? '' } : {}),
   };
   const miroUsesPoReference = String(miroFields.refDocument ?? '').trim() === 'PO';
-  const domesticVendor = taxDefaultsForVendor(String(map?.header.vendor.code ?? ''))?.taxCode === 'V1';
+  const domesticVendor = taxDefaultsForVendor(String(map?.header.vendor?.code ?? ''))?.taxCode === 'V1';
   const showMiroGr = plannedDeliveryCosts || (miroUsesPoReference
     && (miroGoods || !domesticVendor || showGrFields || String(h.refMatDoc ?? '').trim().length > 0));
 
