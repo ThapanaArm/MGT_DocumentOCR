@@ -75,7 +75,7 @@ public static class DeferredVatReversal
     /// Required by Accounting (2026-11-12): every tax invoice on the input tax report carries its
     /// issuer's Tax ID, and it is printed on every one of these papers. "PI-2608011 (PROMPT …)".
     /// </summary>
-    public static List<string> MissingTaxIds(Dictionary<string, object?> doc)
+    public static List<string> MissingTaxIds(Dictionary<string, object?> doc, Func<Dictionary<string, object?>, bool>? include = null)
     {
         var missing = new List<string>();
         var header = doc.Get("header") as Dictionary<string, object?> ?? doc;
@@ -89,6 +89,7 @@ public static class DeferredVatReversal
         var vendorWord = First(header.GetStr("vendorName"));
         foreach (var t in TaxRows(doc))
         {
+            if (include != null && !include(t)) continue;
             if (Num(t.Get("docCurrencyAmt")) == 0) continue;
             var code = t.GetStr("taxCode").Trim().ToUpperInvariant();
             if (code is "VX" or "") continue;

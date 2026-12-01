@@ -14,6 +14,15 @@ namespace MgtOcr.Api.Services;
 public class DocumentIngestService(OcrEngine ocr, DocumentRepository repo, JobLogRepository jobs, Db db,
     MgtOcr.Core.Config.AppConfig config)
 {
+    internal static bool ApplyPlannedDeliveryCategory(string module, string? category, Dictionary<string, object?> header)
+    {
+        if (module != "AP" || !string.Equals(category?.Trim(), "INVENTORY", StringComparison.OrdinalIgnoreCase)) return false;
+        if (header.GetStr("refDocType") == "2" && header.GetStr("refDocument") == "PO") return false;
+        header["refDocType"] = "2";
+        header["refDocument"] = "PO";
+        return true;
+    }
+
     public static string UploadEngineFor(string module, string? requested)
     {
         // Gemini only, whatever the client asks for: ChatGPT Vision was removed (4 Nov 2026) so the
@@ -80,7 +89,8 @@ public class DocumentIngestService(OcrEngine ocr, DocumentRepository repo, JobLo
             var isExpense = string.Equals(category, "EXPENSE", StringComparison.OrdinalIgnoreCase);
             // Inventory (Purchase Order) says so in its name: it is keyed against a purchase order,
             // so it is a Supplier Invoice (MIRO) whether or not the read found the number.
-            var isInventoryPo = string.Equals(category, "INVENTORY_PO", StringComparison.OrdinalIgnoreCase);
+            var isInventoryPo = category.Equals("INVENTORY_PO", StringComparison.OrdinalIgnoreCase);
+            var isPlanned = category.Equals("INVENTORY", StringComparison.OrdinalIgnoreCase);
 
             // The PO is often not printed on the supplier's invoice at all — it rides along as our
             // own PURCHASE ORDER page behind it, which a read centred on page 1 misses. Before
@@ -99,9 +109,10 @@ public class DocumentIngestService(OcrEngine ocr, DocumentRepository repo, JobLo
             }
 
             mod = isExpense ? "II"
-                : isInventoryPo ? "AP"
+                : isInventoryPo || isPlanned ? "AP"
                 : pd.Header.GetStr("poRef").Trim().Length > 0 ? "AP" : "II";
         }
+        ApplyPlannedDeliveryCategory(mod, apDocCategory, pd.Header);
         var ext = ExtConversion.ToExtDict(pd, ExtConversion.OcrPrefillsItemNote(mod, config, salesOrg));
         int docId;
         try

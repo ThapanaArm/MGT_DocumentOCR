@@ -49,6 +49,7 @@ export default function PoReferenceTable({
   posted,
   onTaxCode,
   onAssignAll,
+  hideAutoNotice,
   onAutoNumber,
   onUnassignAll,
   assigning,
@@ -72,6 +73,7 @@ export default function PoReferenceTable({
   /** Pull the purchase order from SAP and assign its items to these lines, as MIRO's "Assign all"
    *  does. Absent when the rows cannot be edited (the header's PO copy, or a posted document). */
   onAssignAll?: () => void;
+  hideAutoNotice?: boolean;
   /** Fills unassigned lines with position x 10 (10, 20, 30 ...). A guess for a purchase order
       whose items have no gaps — see autoNumberPoItems in DocumentPage for why it is a button. */
   onAutoNumber?: () => void;
@@ -249,7 +251,7 @@ export default function PoReferenceTable({
           </span>
         </div>
       )}
-    {lines.some(isAuto) && (
+    {!hideAutoNotice && lines.some(isAuto) && (
       <div
         className="card"
         style={{ padding: '8px 12px', marginBottom: 10, borderLeft: '3px solid var(--warn, #e08900)' }}

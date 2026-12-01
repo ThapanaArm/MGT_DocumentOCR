@@ -64,7 +64,13 @@ public class SapPostQueueWorker(SapPostQueueRepository queue, IServiceScopeFacto
                 HttpContext = new DefaultHttpContext { RequestServices = scope.ServiceProvider },
             };
 
-            var action = await controller.PostDocument(job.DocId, null);
+            using var context = JsonDocument.Parse(job.UserJson!);
+            var request = new Dictionary<string, object?>();
+            if (context.RootElement.TryGetProperty("selection", out var selection))
+                request["selection"] = selection.Clone();
+            if (context.RootElement.TryGetProperty("requireSelection", out var requireSelection))
+                request["requireSelection"] = requireSelection.Clone();
+            var action = await controller.PostDocument(job.DocId, request);
             var value = (action as ObjectResult)?.Value;
             using var json = JsonDocument.Parse(JsonSerializer.Serialize(value, Web));
             var root = json.RootElement;

@@ -99,6 +99,14 @@ public class SapPostQueueRepository(DbConnectionFactory factory)
         return await conn.ExecuteAsync("UPDATE ocr.SapPostQueue SET Status = 1, StartedAt = NULL WHERE Status = 0");
     }
 
+    public async Task<bool> MatchesSelectionAsync(int queueId, string? selection)
+    {
+        await using var conn = await factory.OpenAsync();
+        var saved = await conn.QuerySingleAsync<string?>(
+            "SELECT JSON_QUERY(UserJson, '$.selection') FROM ocr.SapPostQueue WHERE QueueId=@queueId", new { queueId });
+        return saved == selection;
+    }
+
     public async Task<SapPostQueueStatus?> GetAsync(int queueId, CancellationToken ct = default)
     {
         await using var conn = await factory.OpenAsync(ct);

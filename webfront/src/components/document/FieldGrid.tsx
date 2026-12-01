@@ -12,6 +12,7 @@ export default function FieldGrid({
   posted,
   numeric,
   required,
+  readOnlyField,
   onEdit,
 }: {
   fields: FieldDef[];
@@ -19,6 +20,7 @@ export default function FieldGrid({
   posted?: boolean;
   numeric?: boolean;
   required?: string[]; // keys shown with a required (*) marker
+  readOnlyField?: string | readonly string[];
   onEdit: (key: string, value: string) => void;
 }) {
   return (
@@ -31,6 +33,7 @@ export default function FieldGrid({
         const type = declared ?? (!numeric && /date$/i.test(k) ? 'date' : undefined);
         const raw = values[k];
         const isReq = required?.includes(k);
+        const fieldLocked = posted || (typeof readOnlyField === 'string' ? k === readOnlyField : readOnlyField?.includes(k));
         return (
           <div className="f" key={k}>
             <label>
@@ -39,7 +42,7 @@ export default function FieldGrid({
             </label>
             {type === 'select' ? (
               <select
-                disabled={posted}
+                disabled={fieldLocked}
                 value={raw == null ? '' : String(raw)}
                 onChange={(e) => onEdit(k, e.target.value)}
               >
@@ -62,7 +65,7 @@ export default function FieldGrid({
             ) : type === 'date' ? (
               // The app's one date field: shown dd/MM/yyyy in English, stored/sent as YYYY-MM-DD.
               <>
-                <DateInput value={raw == null ? '' : String(raw)} disabled={posted} onChange={(v) => onEdit(k, v)} ariaLabel={label} />
+                <DateInput value={raw == null ? '' : String(raw)} disabled={fieldLocked} onChange={(v) => onEdit(k, v)} ariaLabel={label} />
                 {toIsoDate(raw) === null && (
                   <small className="hint">Read from document: "{String(raw)}" — pick the date</small>
                 )}

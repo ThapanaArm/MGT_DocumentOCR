@@ -44,7 +44,11 @@ public record SapPoCondition(
     decimal Amount,
     string AmountCurrency,
     bool IsGroupCondition,
-    bool IsForAccrual);
+    bool IsForAccrual,
+    string Step = "",
+    string Counter = "",
+    string Supplier = "",
+    bool IsInactive = false);
 
 /// <summary>The purchase order's own header — who it is for and which company placed it.
 ///
@@ -58,7 +62,8 @@ public record SapPurchaseOrderHead(
     string SupplierName,
     string CompanyCode,
     string PurchasingOrganization,
-    string Currency);
+    string Currency,
+    string PaymentTerms = "");
 
 /// <summary>Read-only lookup of a purchase order's items — API_PURCHASEORDER_PROCESS_SRV.
 ///
@@ -122,13 +127,14 @@ public class SapPurchaseOrderClient(AppConfig config, HttpClient httpClient)
 
     /// <summary>Goods-receipt items of a purchase order — API_MATERIAL_DOCUMENT_SRV /
     /// A_MaterialDocumentItem. Raw, every field SAP sends. Empty when the service is not configured.</summary>
-    public async Task<List<JsonElement>> GoodsReceiptItemsAsync(string purchaseOrder)
+    public async Task<List<JsonElement>> GoodsReceiptItemsAsync(string purchaseOrder, bool includePostingDate = false)
     {
         var po = (purchaseOrder ?? "").Trim();
         var baseUrl = config.SapMaterialDocumentBaseUrl;
         if (string.IsNullOrWhiteSpace(baseUrl) || po.Length == 0) return [];
         var url = $"{baseUrl.TrimEnd('/')}/A_MaterialDocumentItem" +
                   $"?$filter={Uri.EscapeDataString($"PurchaseOrder eq '{EscapeODataLiteral(po)}'")}&$top=500&$format=json";
+        if (includePostingDate) url += "&$expand=to_MaterialDocumentHeader";
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
         var auth = string.IsNullOrWhiteSpace(config.SapMaterialDocumentAuthHeader)
             ? config.SapPurchaseOrderAuthHeader : config.SapMaterialDocumentAuthHeader;
@@ -199,7 +205,8 @@ public class SapPurchaseOrderClient(AppConfig config, HttpClient httpClient)
                 GetString(el, "SupplierName") ?? "",
                 GetString(el, "CompanyCode") ?? "",
                 GetString(el, "PurchasingOrganization") ?? "",
-                GetString(el, "DocumentCurrency") ?? "");
+                GetString(el, "DocumentCurrency") ?? "",
+                GetString(el, "PaymentTerms") ?? "");
         }
         catch
         {
@@ -231,7 +238,11 @@ public class SapPurchaseOrderClient(AppConfig config, HttpClient httpClient)
                 GetDecimal(el, "ConditionAmount"),
                 GetString(el, "TransactionCurrency") ?? "",
                 IsFlag(el, "IsGroupCondition"),
-                IsFlag(el, "IsRelevantForAccrual")));
+                IsFlag(el, "IsRelevantForAccrual"),
+                GetString(el, "PricingProcedureStep") ?? "",
+                GetString(el, "PricingProcedureCounter") ?? "",
+                GetString(el, "FreightSupplier") ?? GetString(el, "ConditionSupplier") ?? GetString(el, "Supplier") ?? "",
+                !string.IsNullOrWhiteSpace(GetString(el, "ConditionInactiveReason"))));
         }
         return result;
     }
