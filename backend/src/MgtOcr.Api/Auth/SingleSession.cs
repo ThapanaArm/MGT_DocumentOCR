@@ -7,8 +7,8 @@ namespace MgtOcr.Api.Auth;
 // One device per user; any number of tabs on that device.
 //
 // The browser keeps a random session id in localStorage (shared by all its tabs) and sends it on
-// every API call as X-Session-Id. MGT_Datawarehouse.dbo.Ms_UserSession (AppName='OCR') holds the one
-// id allowed per user. Signing in on
+// every API call as X-Session-Id. ocr.UserSession (OCR's own database, sql/50_user_sync.sql) holds
+// the one id allowed per user. Signing in on
 // a new device calls POST /api/session/claim, which overwrites it ("newest device wins"); the old
 // device's next call gets 401 { code: "SESSION_REPLACED" } and the SPA signs it out.
 //

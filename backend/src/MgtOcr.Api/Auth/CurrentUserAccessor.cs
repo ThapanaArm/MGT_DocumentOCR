@@ -8,7 +8,11 @@ using Microsoft.Extensions.Caching.Memory;
 namespace MgtOcr.Api.Auth;
 
 // Turns a validated token into "this is the person, this is their company". Registered scoped, so
-// the Ms_User lookup happens at most once per request.
+// the user lookup happens at most once per request.
+//
+// Reads OCR's own copy of the users only (ocr.AppUser / ocr.AppUserCompany, sql/50_user_sync.sql) —
+// never MGT_Datawarehouse. Someone not copied yet can sign in after the next user sync (23:30 or the
+// Admin "Sync" button).
 //
 // Two token kinds, two identities:
 //   password token (issued by this app) — identity is the Ms_User UserID in `sub`; resolved by id,
@@ -17,6 +21,7 @@ namespace MgtOcr.Api.Auth;
 public class CurrentUserAccessor(
     IHttpContextAccessor http,
     UserRepository users,
+    UserSyncService sync,
     IMemoryCache cache,
     AppConfig config,
     IWebHostEnvironment env,
@@ -39,9 +44,7 @@ public class CurrentUserAccessor(
 
         // Which issuer minted this token? Ours ("mgtocr") vs Microsoft. amr=pwd is NOT a reliable
         // discriminator — a Microsoft token can also carry amr=pwd — so key off the issuer.
-        var iss = authed ? (principal!.FindFirst("iss")?.Value ?? principal.Claims.FirstOrDefault()?.Issuer ?? "") : "";
-        var fromMicrosoft = iss.Contains("login.microsoftonline.com", StringComparison.OrdinalIgnoreCase)
-                         || iss.Contains("sts.windows.net", StringComparison.OrdinalIgnoreCase);
+        var fromMicrosoft = authed && IsMicrosoftToken(principal!);
         var sub = principal?.FindFirst("sub")?.Value ?? principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
 
         string cacheKey;
@@ -72,8 +75,10 @@ public class CurrentUserAccessor(
             }
             var emailKey = email;
             // Multi-tenant: AuthExtensions' OnTokenValidated stamped the CompanyID that the token's
-            // tenant maps to. The person must ALSO belong to that company in Ms_UserCompany, otherwise
-            // a valid GLC-tenant account whose e-mail happens to exist as an MGT user would get in.
+            // tenant maps to. The person must ALSO belong to that company (Ms_UserCompany, copied to
+            // ocr.AppUserCompany), otherwise a valid GLC-tenant account whose e-mail happens to exist
+            // as an MGT user would get in. The company they WORK as is still this site's company
+            // (UserRepository sets ActiveCompanyId) — MGT and GLC are separate installations.
             var tenantCompany = authed ? principal!.FindFirst(AuthExtensions.CompanyIdClaim)?.Value : null;
             cacheKey = "mgtocr:user:email:" + email.ToLowerInvariant() + ":c" + (tenantCompany ?? "");
             load = async c =>
@@ -86,23 +91,25 @@ public class CurrentUserAccessor(
                         emailKey, tenantCompany);
                     return null;
                 }
-                u.ActiveCompanyId = tenantCompany;
                 return u;
             };
         }
 
+        // The sync version makes a refreshed copy (23:30 / Admin "Sync") apply on the next request.
+        cacheKey += ":v" + sync.Version;
         if (cache.TryGetValue(cacheKey, out CurrentUser? cached)) return _resolved = cached;
 
         var found = await load(ct);
         if (found is null)
-            log.LogWarning("Sign-in refused: no active Ms_User row for {Key}.", cacheKey);
+            log.LogWarning("Sign-in refused: no active user of this company in ocr.AppUser for {Key}.", cacheKey);
 
         // NOTE: the password token still carries "tv" (Ms_User.TokenVersion at sign-in) but it is
         // deliberately NOT checked any more. The Dashboard system bumps TokenVersion on every login, so
         // checking it here kicked OCR users whenever they signed in to the Dashboard. OCR's own
-        // one-device rule lives in Ms_UserSession (AppName='OCR') — see Auth/SingleSession.cs. To force a
-        // user out of OCR: UPDATE their Ms_UserSession row (AppName='OCR') SET SessionId='REVOKED' — every
-        // device is signed out within ~20 s until they sign in again — or set Ms_User.IsActive = 0.
+        // one-device rule lives in ocr.UserSession — see Auth/SingleSession.cs. To force a user out of
+        // OCR: UPDATE ocr.UserSession SET SessionId='REVOKED' WHERE UserID=... — every device is signed
+        // out within ~20 s until they sign in again — or set Ms_User.IsActive = 0 and press Sync
+        // (or UPDATE ocr.AppUser SET IsActive = 0 directly; the next sync copies Ms_User's value back).
         // (Deleting the row does NOT kick anyone: the next request simply re-registers.)
 
         cache.Set(cacheKey, found, TimeSpan.FromSeconds(found is null ? 15 : 60));
@@ -111,9 +118,18 @@ public class CurrentUserAccessor(
 
     public async Task<CurrentUser> RequireAsync(CancellationToken ct = default) =>
         await GetAsync(ct) ?? throw new HttpApiException(403,
-            "This account is not authorized to use the system — no matching user in Ms_User, or IsActive = 0");
+            "This account is not authorized to use the system — not an active user of this company");
 
-    private static string? EmailFromClaims(ClaimsPrincipal p) =>
+    // Which issuer minted this token? Ours ("mgtocr") vs Microsoft. amr=pwd is NOT a reliable
+    // discriminator — a Microsoft token can also carry amr=pwd — so key off the issuer.
+    public static bool IsMicrosoftToken(ClaimsPrincipal p)
+    {
+        var iss = p.FindFirst("iss")?.Value ?? p.Claims.FirstOrDefault()?.Issuer ?? "";
+        return iss.Contains("login.microsoftonline.com", StringComparison.OrdinalIgnoreCase)
+            || iss.Contains("sts.windows.net", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string? EmailFromClaims(ClaimsPrincipal p) =>
         EmailClaims.Select(c => p.FindFirst(c)?.Value)
                    .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
 }

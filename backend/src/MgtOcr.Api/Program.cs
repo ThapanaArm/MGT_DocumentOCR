@@ -170,6 +170,10 @@ var appConfig = new AppConfig
     AuthAudience = Get("AzureAd:Audience"),
     AuthRequiredScope = Get("AzureAd:RequiredScope", "access_as_user"),
     UserDatabase = Get("AzureAd:UserDatabase", "MGT_Datawarehouse"),
+    UserCompanyId = Get("AzureAd:UserCompanyId"),
+    UserAutoSyncEnabled = GetBool("Users:AutoSyncEnabled", true),
+    UserAutoSyncTime = Get("Users:AutoSyncTime", "23:30"),
+    UserAutoSyncTimeZone = Get("Users:AutoSyncTimeZone", "Asia/Bangkok"),
     DevFallbackEmail = Get("AzureAd:DevFallbackEmail"),
     LocalAuthSigningKey = Get("Auth:JwtSigningKey"),
     LocalAuthIssuer = Get("Auth:Issuer", "mgtocr"),
@@ -212,6 +216,11 @@ builder.Services.AddSingleton<MasterRepository>();
 builder.Services.AddSingleton<OcrEngine>();
 builder.Services.AddSingleton(sp => new DocumentRepository(sp.GetRequiredService<Db>()));
 builder.Services.AddSingleton<UserSessionRepository>();
+// Sign-in log + OCR's own copy of the users, refreshed from MGT_Datawarehouse (sql/50_user_sync.sql).
+builder.Services.AddSingleton<LoginLogRepository>();
+builder.Services.AddSingleton<MgtOcr.Api.Auth.UserSyncService>();
+builder.Services.AddSingleton<MgtOcr.Api.Services.UserSyncSchedule>();
+builder.Services.AddHostedService<MgtOcr.Api.Services.UserAutoSyncWorker>();
 builder.Services.AddSingleton<MgtOcr.Api.Auth.SingleSessionService>();
 // Batch OCR queue: a job table + background worker that reads uploaded files off the main request
 // thread (many files at once would otherwise time out the upload request and hit the OCR rate limit).

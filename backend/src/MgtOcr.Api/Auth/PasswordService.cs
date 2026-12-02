@@ -5,47 +5,38 @@ using MgtOcr.Data;
 
 namespace MgtOcr.Api.Auth;
 
-// Verifies a username/password, hashing lazily and self-healing.
+// Verifies a username/password against OCR's own copy of the users (ocr.AppUser) — never
+// MGT_Datawarehouse (2 Dec 2026: OCR reads the Datawarehouse only while syncing users).
 //
-// The flow is deliberately tolerant of how Ms_User is maintained today (rows INSERTed by hand with a
-// plaintext Password, no app in between):
-//   - a stored PasswordHash present  -> verify against it (fast path)
-//   - no hash yet, or the hash no longer matches (someone edited the plaintext by hand)
-//                                     -> fall back to the plaintext source of truth and, on a match,
-//                                        write the hash so next time takes the fast path
-// So a hand-added user just works on first login and gets hashed transparently; a hand-edited
-// password self-corrects. Nothing changes about how users are added.
+// ocr.AppUser.PasswordHash is copied from Ms_User.PasswordHash by the sync (nightly 23:30 + Admin
+// button), which also hashes, beforehand, the plaintext of anyone who has no hash yet. So:
+//   - a new user, or a password changed in Ms_User / the Dashboard, works after the next sync;
+//   - a user is checked only if they are active and in this installation's company.
 //
-// PasswordHasher<T> is part of the ASP.NET Core shared framework (PBKDF2, salted, self-describing),
-// so no extra package is needed and the algorithm can be upgraded later without a schema change.
-public sealed class PasswordService(UserRepository users, ILogger<PasswordService> log)
+// PasswordHasher<T> is part of the ASP.NET Core shared framework (PBKDF2, salted, self-describing) —
+// the same format the Dashboard writes, so both systems read each other's hashes.
+public sealed class PasswordService(UserRepository users)
 {
     private static readonly PasswordHasher<object> Hasher = new();
     private static readonly object Subject = new();
 
-    public sealed record Result(bool Ok, UserRepository.LoginRow? Row);
+    public const string SourceLocal = "LOCAL";
+
+    // Reason is for ocr.LoginLog only — the caller always shows the same message to the person.
+    public sealed record Result(bool Ok, UserRepository.LoginRow? Row, string Source, string? Reason, string? UserId);
 
     public async Task<Result> VerifyAsync(string usernameOrEmail, string password, CancellationToken ct = default)
     {
-        var row = await users.FindLoginRowAsync(usernameOrEmail, ct);
-        if (row is null || !row.IsActive) return new(false, null);
-
-        if (!string.IsNullOrEmpty(row.PasswordHash))
-        {
-            var v = Hasher.VerifyHashedPassword(Subject, row.PasswordHash!, password);
-            if (v != PasswordVerificationResult.Failed) return new(true, row);
-        }
-
-        if (!string.IsNullOrEmpty(row.Password) && FixedTimeEquals(row.Password!, password))
-        {
-            var hash = Hasher.HashPassword(Subject, password);
-            try { await users.SetPasswordHashAsync(row.UserId, hash, ct); }
-            catch (Exception ex) { log.LogWarning(ex, "Could not backfill PasswordHash for user {Id}", row.UserId); }
-            return new(true, row);
-        }
-        return new(false, null);
+        var row = await users.FindLocalLoginRowAsync(usernameOrEmail, ct);
+        if (row is null) return new(false, null, SourceLocal, "Unknown user", null);
+        if (!row.IsActive) return new(false, null, SourceLocal, "Inactive", row.UserId);
+        if (string.IsNullOrEmpty(row.PasswordHash))
+            return new(false, null, SourceLocal, "No password hash yet (sync)", row.UserId);
+        if (Hasher.VerifyHashedPassword(Subject, row.PasswordHash!, password) == PasswordVerificationResult.Failed)
+            return new(false, null, SourceLocal, "Wrong password", row.UserId);
+        return new(true, row, SourceLocal, null, row.UserId);
     }
 
-    private static bool FixedTimeEquals(string a, string b) =>
-        CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(a), Encoding.UTF8.GetBytes(b));
+    // Same algorithm/format as the Dashboard: used by the full sync to hash people who have no hash yet.
+    public static string Hash(string password) => Hasher.HashPassword(Subject, password);
 }
