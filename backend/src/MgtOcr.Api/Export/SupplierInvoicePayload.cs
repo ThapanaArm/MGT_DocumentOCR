@@ -1714,9 +1714,9 @@ public static class SupplierInvoicePayload
                 throw new MgtOcr.Core.HttpApiException(400,
                     $"PO {poRef} item {r.Key.PoItem}: SAP did not return the full pricing step/counter for {r.Key.Cond}.");
             var hasQty = qtyOf.TryGetValue(r.Key, out var lineQty) && lineQty > 0;
-            var unit = poItemByKey.TryGetValue(ItemKey(r.Key.PoItem), out var poIt) ? poIt.Unit : "";
+            var unit = poItemByKey.TryGetValue(ItemKey(r.Key.PoItem), out var poIt) ? (poIt.Unit ?? "").Trim() : "";
             var text = string.Join(", ", r.Select(x => x.Text).Where(t => t.Length > 0).Distinct());
-            result.Add(new Dictionary<string, object?>
+            var costLine = new Dictionary<string, object?>
             {
                 ["SupplierInvoiceItem"] = (++no).ToString(),
                 ["PurchaseOrder"] = poRef,
@@ -1724,8 +1724,6 @@ public static class SupplierInvoicePayload
                 ["DocumentCurrency"] = headerCurrency,
                 ["SupplierInvoiceItemAmount"] = F2(amount),
                 ["SuplrInvcDeliveryCostCndnType"] = r.Key.Cond,
-                ["QuantityInPurchaseOrderUnit"] = hasQty && unit.Length > 0 ? F3(lineQty) : null,
-                ["PurchaseOrderQuantityUnit"] = hasQty && unit.Length > 0 ? unit : null,
                 // Identify the matched PO pricing element using SAP's step and counter.
                 ["SuplrInvcDeliveryCostCndnStep"] = usePricingKey ? condition.Step.Trim() : null,
                 ["SuplrInvcDeliveryCostCndnCount"] = usePricingKey ? condition.Counter.Trim() : null,
@@ -1743,7 +1741,22 @@ public static class SupplierInvoicePayload
                 ["_deliveryCost"] = true,
                 // Estimate from the matched PO pricing element, in invoice currency.
                 ["_accrued"] = pricedItem is null ? "0" : F2(InInvoiceCurrency(pricedItem, condition)),
-            });
+            };
+            // Quantity and unit travel together, or not at all. A key sent as JSON null is not the
+            // same as a key left out: SAP runs a blank unit through the ISO conversion and answers
+            // BM/034 "No measurement unit is assigned to ISO code SPACE" (PO 2130000069 item 10,
+            // 2026-12-02). Before 2026-11-07 these two keys were never sent on a cost line.
+            if (hasQty && unit.Length == 0)
+                throw new MgtOcr.Core.HttpApiException(400,
+                    $"PO {poRef} item {r.Key.PoItem}: มี GR {F3(lineQty)} แล้ว แต่อ่านหน่วย (UOM) ของ PO item จาก SAP ไม่ได้ "
+                    + "— ส่งค่าใช้จ่ายโดยไม่มีหน่วยไม่ได้ (SAP จะตีเป็น 0 หน่วย) ตรวจ UOM ของ item นี้ใน PO (ME23N) "
+                    + "หรือกดดึงข้อมูล PO ใหม่ก่อนส่ง");
+            if (hasQty)
+            {
+                costLine["QuantityInPurchaseOrderUnit"] = F3(lineQty);
+                costLine["PurchaseOrderQuantityUnit"] = unit;
+            }
+            result.Add(costLine);
         }
 
         return result;
@@ -1797,6 +1810,19 @@ public static class SupplierInvoicePayload
                 throw new MgtOcr.Core.HttpApiException(400,
                     $"Goods Receipt {matDoc}/{matDocYear} does not match PO {poRef}, item {itemNo}. Check PO Reference.");
 
+            // SAP converts the unit before anything else and answers a blank one with BM/034 "No
+            // measurement unit is assigned to ISO code SPACE", which names neither the line nor the
+            // cause. A blank comes from a PO item that was not read (so no unit of its own) together
+            // with a unit the document prints in a word SapUnit cannot map, or none at all. Named
+            // here, with the line the person can see on screen.
+            var goodsUnit = Or((match?.Unit ?? "").Trim(), SapUnit(l.GetStr("uom"))).Trim();
+            var goodsQty = QtyInPoUnit(Num(l.Get("qty")), l.GetStr("uom"), match, amount);
+            if (goodsUnit.Length == 0 && goodsQty != 0)
+                throw new MgtOcr.Core.HttpApiException(400,
+                    $"บรรทัด \"{Cut(l.GetStr("desc"), 40)}\" (PO {poRef} item {itemNo}) ไม่มีหน่วย (UOM) — "
+                    + "ระบบอ่านหน่วยจาก PO ไม่ได้ และเอกสารก็ไม่ได้ระบุหน่วยที่แปลงได้ "
+                    + "ใส่ UOM ที่บรรทัดนี้ (เช่น KG) หรือกดดึงข้อมูล PO ใหม่ก่อนส่ง");
+
             result.Add(new Dictionary<string, object?>
             {
                 ["SupplierInvoiceItem"] = (++no).ToString(),
@@ -1814,8 +1840,8 @@ public static class SupplierInvoicePayload
                 // (Namsiang NS00-ITD26091326, PO 2230000049: 1 KG at 1,750.00) was valued by SAP at
                 // the wrong quantity and the difference posted as Stock in Trade + Purchase
                 // Variance (5100000149) where PRD 5100001283 has none.
-                ["QuantityInPurchaseOrderUnit"] = F3(QtyInPoUnit(Num(l.Get("qty")), l.GetStr("uom"), match, amount)),
-                ["PurchaseOrderQuantityUnit"] = Or(match?.Unit ?? "", SapUnit(l.GetStr("uom"))),
+                ["QuantityInPurchaseOrderUnit"] = F3(goodsQty),
+                ["PurchaseOrderQuantityUnit"] = goodsUnit,
                 // Same story for the tax code: the PO's when it was read, otherwise what the
                 // person set on the line, otherwise the document's.
                 ["TaxCode"] = Or(
