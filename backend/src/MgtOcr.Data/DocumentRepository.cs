@@ -38,14 +38,23 @@ public partial class DocumentRepository(Db db)
         return DateTime.TryParseExact(s, "yyyy-MM-dd", null, System.Globalization.DateTimeStyles.None, out var d) ? d : null;
     }
 
-    // Posting Date is the date the document entered the system (upload / OCR), not the date printed
-    // on the document: SAP posts into the period the document is recorded in, and the OCR header
-    // otherwise falls back to invoiceDate. Stamped once at creation and preserved on re-read; the
-    // user can still overwrite it in the header form. SO has no posting date (see Denorm).
-    public static void StampPostingDate(string module, Dictionary<string, object?> header, DateTime when)
+    public static bool UsesShippingInvoiceDate(string module, string? company, string category,
+        Dictionary<string, object?> header) =>
+        module == "AP" && company?.Trim() == "1000"
+        && string.Equals(category.Trim(), "INVENTORY", StringComparison.OrdinalIgnoreCase)
+        && header.GetStr("refDocType").Trim() != "1";
+
+    public static string ShippingPostingDate(Dictionary<string, object?> header) =>
+        header.GetStr("shippingPostingDateOverride").Trim() is { Length: > 0 } selected
+            ? selected : header.GetStr("invoiceDate").Trim();
+
+    // MGT Shipping defaults to the invoice date. Other documents keep their upload date on re-read.
+    public static void StampPostingDate(string module, Dictionary<string, object?> header, DateTime when,
+        string? company, string category)
     {
         if (module == "SO") return;
-        header["postingDate"] = when.ToString("yyyy-MM-dd");
+        header["postingDate"] = UsesShippingInvoiceDate(module, company, category, header)
+            ? ShippingPostingDate(header) : when.ToString("yyyy-MM-dd");
     }
 
     // Tax tab (MIRO / FB60): Tax Reporting Date, Tax Fulfill Date and Tax Date default to the
@@ -179,7 +188,7 @@ public partial class DocumentRepository(Db db)
             var existing = ext.GetStr("confidenceNote");
             ext["confidenceNote"] = existing.Length > 0 ? $"{existing} / {note}" : note;
         }
-        StampPostingDate(module, header, DateTime.Today);
+        StampPostingDate(module, header, DateTime.Today, salesOrg, apDocCategory);
         DefaultTaxDates(module, header);
         var d = Denorm(module, header);
         var docT = DocumentTables.For(module).Doc;

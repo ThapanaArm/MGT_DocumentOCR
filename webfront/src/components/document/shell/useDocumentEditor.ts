@@ -2,6 +2,7 @@ import { useCallback, useRef, useState, type SetStateAction } from 'react';
 import { useAppState } from '../../../state/AppState';
 import { mapDocument, type DocModel, type MapResult } from '../../../api/documents';
 import { num } from '../../../utils/format';
+import { fillTaxBaseAndRate, taxRateForRow } from '../../../utils/invoiceRecal';
 import { WHT_CODE_RATE } from '../../../constants/fields';
 
 /* =====================================================================
@@ -134,7 +135,17 @@ export function useDocumentEditor(user: string) {
     setDoc((d) => {
       if (!d) return d;
       const items = (d.header.taxItems || []).slice();
-      items[i] = { ...items[i], [k]: v };
+      const previous = items[i];
+      const row = { ...previous, [k]: v };
+      if (d.module === 'AP') {
+        if (k === 'baseAmount') row.baseAmountAuto = false;
+        if (k === 'taxCode' && previous && taxRateForRow(previous) !== undefined && taxRateForRow(row) === undefined) {
+          if (previous.baseAmountAuto === true) row.baseAmount = '';
+          row.baseAmountAuto = false;
+          row.taxRate = '';
+        }
+      }
+      items[i] = d.module === 'AP' && (k === 'taxCode' || k === 'docCurrencyAmt') ? fillTaxBaseAndRate(row) : row;
       return { ...d, header: { ...d.header, taxItems: items } };
     });
   const addTaxItem = () =>

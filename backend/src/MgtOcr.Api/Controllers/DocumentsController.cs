@@ -362,6 +362,12 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
         var doc = await repo.GetDocumentAsync(docId);
         var module = doc.GetStr("module");
         var header = body.Get("header") as Dictionary<string, object?> ?? (Dictionary<string, object?>)doc["header"]!;
+        var salesOrg = module == "AP" ? await repo.GetCompanyAsync(docId) : null;
+        if (DocumentRepository.UsesShippingInvoiceDate(module, salesOrg, doc.GetStr("apDocCategory"), header))
+            header["postingDate"] = DocumentRepository.ShippingPostingDate(header);
+        foreach (var row in Export.SapImportSupplierInvoiceExcel.ReadRows(header, "glItems"))
+            if (Export.SupplierInvoicePayload.RequiresInputTaxCode(module, salesOrg, row.GetStr("glAccount")))
+                row["taxCode"] = Export.DeferredVatReversal.InputTaxCode;
         var lines = (body.Get("lines") as List<object?>)?.OfType<Dictionary<string, object?>>().ToList();
         if (!await repo.SaveDraftAsync(docId, module, header, lines))
             throw new HttpApiException(409, "This document is no longer editable");
@@ -840,6 +846,7 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
             : "gemini";
         // Re-reading follows the company the document is already filed under, so a second read
         // never silently swaps MGT's rules for GLC's (CompanyRules treats an empty value as GLC).
+        var salesOrg = await repo.GetCompanyAsync(docId);
         // ocr.JobLog: a re-read is a NEW run of this document, so it opens its own JobNumber —
         // the first read's tokens are already billed and must not be merged into this one.
         var reocrJobNumber = await jobLog.NextJobNumberAsync();
@@ -851,7 +858,7 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
         ParsedDocument pd;
         try
         {
-            pd = await ocr.ExtractAsync(storedPath, module, reocrEngine, reocrPw, await repo.GetCompanyAsync(docId),
+            pd = await ocr.ExtractAsync(storedPath, module, reocrEngine, reocrPw, salesOrg,
                 doc.GetStr("apDocCategory"), pageHint);
         }
         catch (Exception ex)
@@ -865,18 +872,21 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
         var filled = await repo.ApplyVendorMemoryAsync(module, pd.Header);
         if (module is "AP" or "II")
             await HttpContext.RequestServices.GetRequiredService<MgtOcr.Api.Services.WhtVendorRules>()
-                .ApplyAsync(pd, await repo.GetCompanyAsync(docId));
+                .ApplyAsync(pd, salesOrg);
         if (filled.Count > 0)
         {
             var note = "Filled from a previously confirmed partner (not read directly from this document): " + string.Join(", ", filled);
             pd.ConfidenceNote = pd.ConfidenceNote.Length > 0 ? $"{pd.ConfidenceNote} / {note}" : note;
         }
-        // Keep the posting date this document was stamped with at upload — a re-read must not move it
-        // to today, and the fresh OCR header would otherwise fall back to the invoice date.
-        var keptPosting = ((Dictionary<string, object?>)doc["header"]!).GetStr("postingDate");
+        // Preserve the old posting date for documents that use an independent posting date.
+        var previousHeader = (Dictionary<string, object?>)doc["header"]!;
+        var keptPosting = previousHeader.GetStr("postingDate");
+        if (previousHeader.GetStr("shippingPostingDateOverride") is { Length: > 0 } shippingOverride)
+            pd.Header["shippingPostingDateOverride"] = shippingOverride;
         DocumentRepository.StampPostingDate(module, pd.Header,
             DateTime.TryParseExact(keptPosting, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.None, out var kp) ? kp : DateTime.Today);
+                System.Globalization.DateTimeStyles.None, out var kp) ? kp : DateTime.Today,
+            salesOrg, doc.GetStr("apDocCategory"));
         DocumentRepository.DefaultTaxDates(module, pd.Header);
         var dn = DocumentRepository.Denorm(module, pd.Header);
         var rawText = pd.RawText.Length > 20000 ? pd.RawText[..20000] : pd.RawText;
@@ -2017,6 +2027,14 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
             var goodsReceiptItems = new List<System.Text.Json.JsonElement>();
             var apCompany = (await ExportCompanyAsync(Convert.ToInt32(doc.Get("docId") ?? 0)))?.CompanyCode
                 ?? config.SapCompanyCode;
+            if (forPost && DocumentRepository.UsesShippingInvoiceDate(module, apCompany, doc.GetStr("apDocCategory"), header))
+            {
+                if (SapPayloadBuilder.ODataDate(header.Get("invoiceDate")) == null)
+                    throw new HttpApiException(400, "Enter a valid Shipping Invoice Date before sending to SAP.");
+                if (!DateOnly.TryParseExact(DocumentRepository.ShippingPostingDate(header), "yyyy-MM-dd",
+                    System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out _))
+                    throw new HttpApiException(400, "Enter a valid Shipping Posting Date (yyyy-MM-dd) before sending to SAP.");
+            }
             var requireMiroReceipt = UsesMiroGoodsPostingDate(doc) && doc.GetStr("status") != "POSTED";
             // The lookup is skipped entirely once every goods line already names its PO item:
             // the person assigned them on the PO Reference tab, and those numbers are what the
@@ -2174,6 +2192,41 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
             // Codes the vendor map sends to the same SAP supplier count as one supplier.
             string SameParty(string code) =>
                 config.SapSupplierInvoiceVendorMap.TryGetValue(code.Trim(), out var to) ? to : code.Trim();
+            if (party.Length > 0 && Export.SupplierInvoicePayload.SingleMgtLocalHandlingLine(doc, apCompany) is { } localCharge)
+            {
+                var extra = (Dictionary<string, object?>)localCharge["extra"]!;
+                var chargeVendor = extra.GetStr("vendorCode").Trim();
+                string VendorTaxId(string code) => new string(masterData.Vendors.FirstOrDefault(v =>
+                    SameParty(v.GetStr("VendorCode")) == SameParty(code)).GetStr("TaxId").Where(char.IsDigit).ToArray());
+                var mainTaxId = new string(header.GetStr("vendorTaxId").Where(char.IsDigit).ToArray());
+                if (mainTaxId.Length != 13) mainTaxId = VendorTaxId(party);
+                var chargeTaxId = chargeVendor.Length > 0 ? VendorTaxId(chargeVendor) : "";
+                if (chargeTaxId.Length == 13 && mainTaxId.Length == 13 && chargeTaxId != mainTaxId)
+                    throw new HttpApiException(400, $"Local Handling vendor {chargeVendor} has a different Tax ID from invoice vendor {party}. Check the vendor mapping before sending to SAP.");
+
+                // A single Local Handling bill owns its supporting VAT, WHT and manual G/L rows.
+                // Their issuer identities stay on the tax rows. They do not create another supplier invoice.
+                var localLine = new Dictionary<string, object?>(localCharge)
+                {
+                    ["extra"] = new Dictionary<string, object?>(extra) { ["vendorCode"] = party },
+                };
+                var localHeader = new Dictionary<string, object?>(header)
+                {
+                    ["_invoiceRef"] = extra.GetStr("sapRef").Trim() is { Length: > 0 } editedRef
+                        ? editedRef : header.GetStr("invoiceNo").Trim(),
+                };
+                var localDoc = new Dictionary<string, object?>(doc)
+                {
+                    ["header"] = localHeader,
+                    ["lines"] = lines.Select(line => ReferenceEquals(line, localCharge) ? localLine : line).ToList(),
+                };
+                // Pass an invoice party filter so gross is calculated from this draft's lines, not the bundle total.
+                var localPayload = Export.SupplierInvoicePayload.Build(localDoc, apCompany, party, poItems, source,
+                    apTerms, party, goodsReceiptItems, config.SapSupplierInvoiceTaxBaseClearingAccount, _ => party, perPo);
+                if (MappingHelpers.Num(localPayload.Get("InvoiceGrossAmount")) <= 0)
+                    throw new HttpApiException(400, "The Local Handling invoice total must be positive. Review the PO and G/L amounts before sending to SAP.");
+                return (TestReference([MapVendors(localPayload)], doc), res);
+            }
             var vendors = Export.SupplierInvoicePayload.VendorsOf(doc, SameParty);
             // MGT (AP, 2026-11-16): one document per supplier INVOICE — FLS's Freight and Local
             // Handling invoices go as two documents (PRD 5100000595 / 596).
@@ -2996,6 +3049,17 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
                             HeaderJson=JSON_MODIFY(JSON_MODIFY(HeaderJson, '$.postingDate', @postingDate), '$.refMatDocYear', @year)
                         WHERE DocId=@docId
                         """, new { docId, postingDate = goodsHeader.GetStr("postingDate"), year = goodsHeader.GetStr("refMatDocYear") }, tx);
+                }
+                else if (doc.Get("header") is Dictionary<string, object?> shippingHeader
+                    && DocumentRepository.UsesShippingInvoiceDate(module, results[0].Payload.GetStr("CompanyCode"),
+                        doc.GetStr("apDocCategory"), shippingHeader))
+                {
+                    var postingDate = SapClient.SapDateIso(results[0].Payload.GetStr("PostingDate"));
+                    await conn.ExecuteAsync($"""
+                        UPDATE {docT} SET PostingDate=CONVERT(date, @postingDate, 23),
+                            HeaderJson=JSON_MODIFY(HeaderJson, '$.postingDate', @postingDate)
+                        WHERE DocId=@docId
+                        """, new { docId, postingDate }, tx);
                 }
                 await conn.ExecuteAsync($"UPDATE {docT} SET Status='POSTED', SapDocNo=@sapDocNo, CompanyCode=@companyCode, PostedAt=SYSDATETIME(), PostedBy=@user, UpdatedAt=SYSDATETIME() WHERE DocId=@docId",
                     new { sapDocNo = documentSapDocNo, companyCode, user, docId }, tx);

@@ -63,32 +63,34 @@ export const GL_PO_GOODS = '';
 // different rates, really post to the same one.
 export const GL_WITHHOLDING_TAX = '21431003';
 
-export const TAX_CODES: Array<[string, string]> = [
+const TAX_CODE_OPTIONS: Array<[string, string, number]> = [
   // Input tax
-  ['V1', 'V1 — Input VAT 7%'],
-  ['V0', 'V0 — Input VAT 0%'],
-  ['V2', 'V2 — Input VAT 10%'],
-  ['V3', 'V3 — Input VAT 0% - Imports (Services)'],
-  ['V4', 'V4 — Input VAT RC 7% - Imports Services'],
-  ['VX', 'VX — Input VAT Exempt Purchases'],
+  ['V1', 'V1 — Input VAT 7%', 7],
+  ['V0', 'V0 — Input VAT 0%', 0],
+  ['V2', 'V2 — Input VAT 10%', 10],
+  ['V3', 'V3 — Input VAT 0% - Imports (Services)', 0],
+  ['V4', 'V4 — Input VAT RC 7% - Imports Services', 7],
+  ['VX', 'VX — Input VAT Exempt Purchases', 0],
   // Deferred input tax (tax invoice not yet received)
-  ['D1', 'D1 — Input Deferred Tax 7%'],
-  ['D0', 'D0 — Input Deferred Tax 0%'],
-  ['D2', 'D2 — Input Deferred Tax 10%'],
+  ['D1', 'D1 — Input Deferred Tax 7%', 7],
+  ['D0', 'D0 — Input Deferred Tax 0%', 0],
+  ['D2', 'D2 — Input Deferred Tax 10%', 10],
   // Unclaimable input tax
-  ['U1', 'U1 — Unclaimed Purchase Tax Rate 7% (incl. Assets & Exp)'],
-  ['U2', 'U2 — Unclaimed Purchase Tax Rate 10% (incl. Assets & Exp)'],
-  ['N1', "N1 — Unclaimed Purchase Tax Rate 7% (can't to exp.)"],
-  ['N2', "N2 — Unclaimed Purchase Tax Rate 10% (can't to exp.)"],
-  ['WP', 'WP — Non-taxable Purchase: 0%'],
+  ['U1', 'U1 — Unclaimed Purchase Tax Rate 7% (incl. Assets & Exp)', 7],
+  ['U2', 'U2 — Unclaimed Purchase Tax Rate 10% (incl. Assets & Exp)', 10],
+  ['N1', "N1 — Unclaimed Purchase Tax Rate 7% (can't to exp.)", 7],
+  ['N2', "N2 — Unclaimed Purchase Tax Rate 10% (can't to exp.)", 10],
+  ['WP', 'WP — Non-taxable Purchase: 0%', 0],
   // Output tax (not used on a supplier invoice, kept so the list matches SAP)
-  ['O0', 'O0 — Output VAT 0%'],
-  ['O1', 'O1 — Output VAT 7%'],
-  ['O2', 'O2 — Output VAT 10%'],
-  ['OX', 'OX — Output VAT Exempt Sales'],
-  ['DL', 'DL — Output Deferred Tax 0%'],
-  ['WS', 'WS — Non-taxable Sales: 0%'],
+  ['O0', 'O0 — Output VAT 0%', 0],
+  ['O1', 'O1 — Output VAT 7%', 7],
+  ['O2', 'O2 — Output VAT 10%', 10],
+  ['OX', 'OX — Output VAT Exempt Sales', 0],
+  ['DL', 'DL — Output Deferred Tax 0%', 0],
+  ['WS', 'WS — Non-taxable Sales: 0%', 0],
 ];
+export const TAX_CODES: Array<[string, string]> = TAX_CODE_OPTIONS.map(([code, label]) => [code, label]);
+export const TAX_CODE_RATES = new Map(TAX_CODE_OPTIONS.map(([code, , rate]) => [code, rate]));
 
 // Government agencies that only ever print their name in Thai on a receipt. The input-VAT report
 // and every screen in this app are in English, so the name is swapped to the agency's official

@@ -45,7 +45,7 @@ import {
 import { SEND_DISABLED_AP } from '../constants/flags';
 import { dt, fileRetention, fmt, fmtAmt, fmtCost, intFmt, moduleLabel, num, statusBadge } from '../utils/format';
 import ShippingCheck, { missingShippingAmount, shippingCheckRows } from '../components/document/ShippingCheck';
-import { invoiceNumber, invoiceRecalTotals, recalculateInvoice } from '../utils/invoiceRecal';
+import { fillTaxBaseAndRate, invoiceNumber, invoiceRecalTotals, recalculateInvoice } from '../utils/invoiceRecal';
 import { findDupes } from '../utils/dupes';
 import Steps from '../components/Steps';
 import Modal, { ModalHeader } from '../components/Modal';
@@ -910,6 +910,7 @@ function padBranch(value: unknown): string {
 
 function seedTaxItems(d: DocModel): DocModel {
   if (d.module !== 'AP' && d.module !== 'II') return d;
+  const autoTaxRate = d.module === 'AP' && !['POSTED', 'SPLIT', 'PARTIAL', 'POSTING'].includes(String(d.status));
   // Rows the user already has stay as they are — only a row with no D/C at all gets the S default.
   if (d.header.taxItems && d.header.taxItems.length) {
     const items = d.header.taxItems.map((t: Record<string, unknown>) => {
@@ -918,7 +919,7 @@ function seedTaxItems(d: DocModel): DocModel {
       // here so the screen and the exported file are in English without needing a re-read.
       const en = agencyNameEn(row.issuerName);
       if (en !== String(row.issuerName ?? '')) row.issuerName = en;
-      return row;
+      return autoTaxRate ? fillTaxBaseAndRate(row) : row;
     });
     // Duty rows that are not on the Tax tab yet are appended rather than ignored: a document read
     // before duties were recognised has its VAT row already, so the whole seed used to be skipped
@@ -980,7 +981,7 @@ function seedTaxItems(d: DocModel): DocModel {
     taxDocDate: String(src?.extra?.taxDocDate ?? ''),
     baseAmount:
       Number(src?.extra?.baseAmount) ||
-      (value > 0 && rate ? Math.round((value / (rate / 100)) * 100) / 100 : 0),
+      (!autoTaxRate && value > 0 && rate ? Math.round((value / (rate / 100)) * 100) / 100 : 0),
   });
   // A shipping bundle carries VAT on several invoices; the read returns one "VAT" line per
   // invoice, so seed a tax row for each instead of a single row for one page's VAT.
@@ -1019,7 +1020,7 @@ function seedTaxItems(d: DocModel): DocModel {
     .map((r) => ({ ...r, taxCode: 'VX', taxRate: '0' }));
   const rows = linkDutyRows(fillMissingTaxIds([...vatRows, ...dutyRows]));
   if (!rows.length) return d;
-  return { ...d, header: { ...d.header, taxItems: rows } };
+  return { ...d, header: { ...d.header, taxItems: autoTaxRate ? rows.map(fillTaxBaseAndRate) : rows } };
 }
 
 // A tax invoice from the same issuer appears more than once in a bundle (a government receipt
@@ -1677,6 +1678,11 @@ export default function DocumentPage() {
   // mapping/tax/wht/gl) for BOTH posted and split, while `posted` alone still drives the posted-only
   // UI (the "sent to SAP" banner, step 3). Split shows its own banner + status below.
   const locked = posted || isSplit || partial;
+  const editShippingPostingDate = !grLocked && doc.module === 'AP' && String(invoiceCompanyCode).trim() === '1000'
+    && String(doc.apDocCategory ?? '').trim().toUpperCase() === 'INVENTORY'
+    && String(h.refDocType ?? '').trim() !== '1';
+  const derivedPostingDate = miroGoods && !grLocked ? checkedGr?.date ?? ''
+    : editShippingPostingDate ? (h.shippingPostingDateOverride || h.invoiceDate || '') : undefined;
   // Uploaded file of a never-posted document is removed after the retention period (FileCleanupWorker).
   const retention = fileRetention(doc, doc.retentionHours);
   const fileExpired = retention.kind === 'expired';
@@ -3146,6 +3152,16 @@ export default function DocumentPage() {
      corrected. So the Text is rebuilt whenever the Reference changes, but ONLY while it still
      holds exactly what was generated from the old Reference — a text somebody typed is theirs. */
   const editHeaderSynced = (k: string, v: string) => {
+    if (editShippingPostingDate && (k === 'postingDate' || k === 'invoiceDate')) {
+      setDoc(current => {
+        if (!current) return current;
+        const header = { ...current.header, [k]: v };
+        if (k === 'postingDate') header.shippingPostingDateOverride = v;
+        header.postingDate = header.shippingPostingDateOverride || header.invoiceDate || '';
+        return { ...current, header };
+      });
+      return;
+    }
     editHeader(k, v);
     // The header's PO Reference and the PO Reference tab's Purchasing Order are one number: change
     // either and the other follows (AP, 2026-11-18). A multi-PO bundle's list ("2230000511,
@@ -3413,6 +3429,7 @@ export default function DocumentPage() {
     module: doc.module,
     items: glRows.items,
     posted: locked,
+    lockInputTaxCode: !locked && doc.module === 'AP' && String(invoiceCompanyCode).trim() === '1000',
     onEdit: (i: number, k: string, v: string) => editGlItem(glRows.at[i], k, v),
     // New rows belong to the supplier tab that is open, with the PO as Assignment (PRD 5100000710).
     onAdd: (preset?: Record<string, any>) =>
@@ -3427,6 +3444,7 @@ export default function DocumentPage() {
   const taxProps = {
     items: taxRows.items,
     posted: locked,
+    autoTaxRate: doc.module === 'AP',
     onEdit: (i: number, k: string, v: string) => editTaxItem(taxRows.at[i], k, v),
     onAdd: addTaxItem,
     onDelete: (i: number) => delTaxItem(taxRows.at[i]),
@@ -3781,7 +3799,7 @@ export default function DocumentPage() {
           {doc.module !== 'II' && (
             <>
               <p className="sec-title">HEADER — Header Information</p>
-              <FieldGrid fields={headerDefFor(doc.module)} values={miroGoods && !grLocked ? { ...h, postingDate: checkedGr?.date ?? '' } : h}
+              <FieldGrid fields={headerDefFor(doc.module)} values={derivedPostingDate !== undefined ? { ...h, postingDate: derivedPostingDate } : h}
                 posted={locked} readOnlyField={miroGoods ? 'postingDate' : undefined} onEdit={editHeaderSynced} />
             </>
           )}
@@ -3912,7 +3930,7 @@ export default function DocumentPage() {
             // uncontrolled (see the Totals card).
             key={vendorFilter || 'all'}
             groups={AP_TRADE_GROUPS}
-            values={miroGoods && !grLocked ? { ...(vendorTotals ?? h), postingDate: checkedGr?.date ?? '' } : vendorTotals ?? h}
+            values={derivedPostingDate !== undefined ? { ...(vendorTotals ?? h), postingDate: derivedPostingDate } : vendorTotals ?? h}
             posted={locked}
             readOnlyField={miroGoods ? 'postingDate' : undefined}
             onEdit={editHeaderSynced}

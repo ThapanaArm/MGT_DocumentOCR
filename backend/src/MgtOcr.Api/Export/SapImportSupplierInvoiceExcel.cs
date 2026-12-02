@@ -1,5 +1,6 @@
 ﻿using ClosedXML.Excel;
 using MgtOcr.Core;
+using MgtOcr.Data;
 
 namespace MgtOcr.Api.Export;
 
@@ -133,6 +134,8 @@ public static class SapImportSupplierInvoiceExcel
         // accrued at, so it is the only one that clears that accrual to zero.
         doc = InPurchaseOrderCurrency(doc);
         var header = (Dictionary<string, object?>)doc["header"]!;
+        var postingDate = DocumentRepository.UsesShippingInvoiceDate(doc.GetStr("module"), companyCode,
+            doc.GetStr("apDocCategory"), header) ? DocumentRepository.ShippingPostingDate(header) : header.GetStr("postingDate");
         var glItems = ReadRows(header, "glItems");
         // A PO-referenced invoice (MIRO) never fills the G/L Account Items table on screen — that
         // table is seeded for FB60 only — so the file used to come out with headers and nothing
@@ -249,7 +252,7 @@ public static class SapImportSupplierInvoiceExcel
                     ? SupplierInvoicePayload.GoodsReference(header, header.GetStr("poRef").Trim())
                     : header.GetStr("invoiceNo"), 16));
                 Date(ws.Cell(row, C_DocDate), header.GetStr("invoiceDate"));
-                Date(ws.Cell(row, C_PostingDate), header.GetStr("postingDate"));
+                Date(ws.Cell(row, C_PostingDate), postingDate);
                 Text(ws.Cell(row, C_DocType), Cut(Or(header.GetStr("sapDocType"), "RE"), 2));
                 Text(ws.Cell(row, C_HeaderText), Cut(header.GetStr("headerText"), 25));
                 Text(ws.Cell(row, C_Currency), Cut(Or(header.GetStr("currency"), "THB"), 5));
@@ -288,7 +291,8 @@ public static class SapImportSupplierInvoiceExcel
                 Text(ws.Cell(row, C_ItemDrCr), "H");
                 Money(ws.Cell(row, C_ItemAmount), amount);
                 // The line's own code when the screen has one, else the document-level default.
-                Text(ws.Cell(row, C_ItemTaxCode), Or(Cut(g.GetStr("taxCode"), 2), headerTaxCode));
+                Text(ws.Cell(row, C_ItemTaxCode), SupplierInvoicePayload.RequiresInputTaxCode(doc.GetStr("module"), companyCode, g.GetStr("glAccount"))
+                    ? DeferredVatReversal.InputTaxCode : Or(Cut(g.GetStr("taxCode"), 2), headerTaxCode));
                 Text(ws.Cell(row, C_ItemAssignment), Cut(g.GetStr("assignment"), 18));
                 Code(ws.Cell(row, C_ItemCostCenter), Cut(g.GetStr("costCenter"), 10));
                 Code(ws.Cell(row, C_ItemProfitCenter), Cut(g.GetStr("profitCenter"), 10));

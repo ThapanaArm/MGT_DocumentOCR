@@ -1,5 +1,6 @@
 import { fmt, num } from '../../utils/format';
 import { TAX_CODES, isDutyRow } from '../../constants/fields';
+import { taxRateForRow } from '../../utils/invoiceRecal';
 
 /* Tax Data grid from the SAP "Enter Incoming Invoice · Tax" tab
    (header.taxItems). Columns: D/C, Tax Doc. Currency, Tax Code,
@@ -45,6 +46,7 @@ export default function TaxDataTable({
   onEdit,
   onAdd,
   onDelete,
+  autoTaxRate,
   bare,
   title = 'Tax Data',
 }: {
@@ -53,6 +55,7 @@ export default function TaxDataTable({
   onEdit: (i: number, key: string, value: string) => void;
   onAdd: () => void;
   onDelete: (i: number) => void;
+  autoTaxRate?: boolean;
   bare?: boolean; // render without the outer .card wrapper (for use inside a tabbed card)
   title?: string;
 }) {
@@ -109,6 +112,7 @@ export default function TaxDataTable({
                   const code = String(t.taxCode ?? '').trim().toUpperCase();
                   const dutyOrFee = isDutyOrFee(t);
                   const vatKind = dutyOrFee ? undefined : vatKindForCode(code);
+                  const fixedRate = autoTaxRate && taxRateForRow(t) !== undefined;
                   return <tr key={i}>
                     <td>
                       <input
@@ -224,11 +228,9 @@ export default function TaxDataTable({
                     </td>
                     <td className="num">
                       <input
-                        defaultValue={fmt(t.baseAmount)}
+                        value={typeof t.baseAmount === 'number' ? fmt(t.baseAmount) : String(t.baseAmount ?? '')}
                         readOnly={posted}
-                        onFocus={(e) => (e.target.value = String(num(e.target.value)))}
-                        onBlur={(e) => (e.target.value = fmt(e.target.value))}
-                        onInput={(e) => onEdit(i, 'baseAmount', (e.target as HTMLInputElement).value)}
+                        onChange={(e) => onEdit(i, 'baseAmount', e.currentTarget.value)}
                       />
                     </td>
                     <td>
@@ -240,8 +242,8 @@ export default function TaxDataTable({
                     </td>
                     <td>
                       <input
-                        value={t.taxRate || ''}
-                        readOnly={posted}
+                        value={t.taxRate ?? ''}
+                        readOnly={posted || fixedRate}
                         onChange={(e) => onEdit(i, 'taxRate', e.target.value)}
                       />
                     </td>

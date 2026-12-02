@@ -1,4 +1,5 @@
 ﻿using MgtOcr.Core;
+using MgtOcr.Data;
 using MgtOcr.Sap;
 
 namespace MgtOcr.Api.Export;
@@ -26,6 +27,10 @@ public static class SupplierInvoicePayload
 {
     internal const string VxDeferredVatMessage =
         "Supplier Invoice แบบ VX ไม่ได้ลง Deferred VAT จากใบกำกับแนบ กรุณาตรวจบัญชีคู่รายการก่อนทำ JV ภาษีซื้อ";
+
+    internal static bool RequiresInputTaxCode(string module, string? companyCode, string account) =>
+        module == "AP" && companyCode?.Trim() == "1000"
+        && account.Trim().TrimStart('0') == DeferredVatReversal.GlInputTax;
 
     internal static bool UsesVxForDeliveryCosts(Dictionary<string, object?> doc, string companyCode)
     {
@@ -61,6 +66,7 @@ public static class SupplierInvoicePayload
         // Cargoport and Port Authority VAT) became a document of their own with no lines at all.
         string Party(string code) => sameParty == null ? code.Trim() : sameParty(code.Trim());
         var header = doc.Get("header") as Dictionary<string, object?> ?? new Dictionary<string, object?>();
+        var module = doc.GetStr("module");
         var poRef = PoNumber(header);
         var currency = Or(header.GetStr("currency").Trim(), "THB");
         var businessPlace = Or(header.GetStr("businessPlace").Trim(), HeadOffice);
@@ -299,7 +305,9 @@ public static class SupplierInvoicePayload
             var acct = g.GetStr("glAccount").Trim();
             var amount = Math.Abs(Num(g.Get("amount")));
             if (acct.Length == 0 || amount == 0) continue;
-            var code = Or(g.GetStr("taxCode").Trim().ToUpperInvariant(), "VX");
+            var code = RequiresInputTaxCode(module, companyCode, acct)
+                ? DeferredVatReversal.InputTaxCode
+                : Or(g.GetStr("taxCode").Trim().ToUpperInvariant(), "VX");
             if (invoiceVx && (code != "VX" ||
                 acct.TrimStart('0') is DeferredVatReversal.GlInputTax or DeferredVatReversal.GlDeferredInputTax))
                 throw new MgtOcr.Core.HttpApiException(400,
@@ -665,7 +673,12 @@ public static class SupplierInvoicePayload
         // the Customs Department's invoice with MM_IV_SI_API/006 "Items must be numbered
         // sequentially. Item 0002 should be number 0001".
         for (var gi = 0; gi < glAccountItems.Count; gi++)
-            ((Dictionary<string, object?>)glAccountItems[gi])["SupplierInvoiceItem"] = (gi + 1).ToString();
+        {
+            var row = (Dictionary<string, object?>)glAccountItems[gi];
+            row["SupplierInvoiceItem"] = (gi + 1).ToString();
+            if (RequiresInputTaxCode(module, companyCode, row.GetStr("GLAccount")))
+                row["TaxCode"] = DeferredVatReversal.InputTaxCode;
+        }
 
         // Shipping documents (delivery costs, duty, fees — anything that is not a plain goods
         // invoice against a PO) go to SAP PARKED, not posted: AP opens the draft, checks it and
@@ -730,16 +743,19 @@ public static class SupplierInvoicePayload
         // (19.05.69 stays 19.05.69); an OVERSEAS supplier's (vendor 2xxxxxx) is dated the day it is
         // keyed — the posting date — and so are its tax dates (PRD 5105601346 GOOD EARTH: invoice
         // printed 6 Aug 2025, Invoice date 06.11.2025 = Posting Date). Never across months.
-        var overseas = invoicingParty.Trim().StartsWith('2')
+        var shippingInvoiceDate = DocumentRepository.UsesShippingInvoiceDate(doc.GetStr("module"), companyCode,
+            doc.GetStr("apDocCategory"), header);
+        var overseas = !shippingInvoiceDate && invoicingParty.Trim().StartsWith('2')
             && SapPayloadBuilder.ODataDate(header.Get("postingDate")) != null;
         object? DateOr(string field) => overseas ? header.Get("postingDate") : header.Get(field);
+        var invoiceDate = SapPayloadBuilder.ODataDate(header.Get("invoiceDate"));
         var payload = new Dictionary<string, object?>
         {
             ["_target"] = Endpoint,
             ["CompanyCode"] = companyCode,
-            ["DocumentDate"] = SapPayloadBuilder.ODataDate(DateOr("invoiceDate")),
-            ["PostingDate"] = SapPayloadBuilder.ODataDate(header.Get("postingDate"))
-                ?? SapPayloadBuilder.ODataDate(header.Get("invoiceDate")),
+            ["DocumentDate"] = shippingInvoiceDate ? invoiceDate : SapPayloadBuilder.ODataDate(DateOr("invoiceDate")),
+            ["PostingDate"] = shippingInvoiceDate ? SapPayloadBuilder.ODataDate(DocumentRepository.ShippingPostingDate(header))
+                : SapPayloadBuilder.ODataDate(header.Get("postingDate")) ?? invoiceDate,
             ["InvoicingParty"] = invoicingParty,
             // Each supplier's document carries ITS OWN invoice number — the one on its tax
             // invoice — not the bundle's. Falls back to the document's number, then the PO.
@@ -1207,6 +1223,26 @@ public static class SupplierInvoicePayload
 
     private static string InvoiceNoOf(IEnumerable<Dictionary<string, object?>> taxRows) =>
         taxRows.Select(t => t.GetStr("taxDocNo").Trim()).FirstOrDefault(v => v.Length > 0) ?? "";
+
+    internal static Dictionary<string, object?>? SingleMgtLocalHandlingLine(Dictionary<string, object?> doc, string companyCode)
+    {
+        if (doc.Get("header") is not Dictionary<string, object?> header
+            || !DocumentRepository.UsesShippingInvoiceDate(doc.GetStr("module"), companyCode, doc.GetStr("apDocCategory"), header)
+            || header.GetStr("refDocType").Trim() != "2" || header.GetStr("invoiceNo").Trim().Length == 0
+            || doc.Get("lines") is not IEnumerable<Dictionary<string, object?>> lines) return null;
+
+        var charges = lines.Where(l => Num(l.Get("amount")) != 0
+            && l.GetStr("extCode").Trim().ToUpperInvariant() is not ("VAT" or "WHT")
+            && !System.Text.RegularExpressions.Regex.IsMatch(l.GetStr("desc"), @"^\s*(VAT|WITHHOLDING)",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase)).Take(2).ToList();
+        if (charges.Count != 1 || charges[0].Get("extra") is not Dictionary<string, object?> extra) return null;
+
+        var condition = Or(extra.GetStr("deliveryCondType").Trim(), extra.GetStr("condType").Trim());
+        var isLocal = condition.Length > 0 ? condition.Equals("ZLH1", StringComparison.OrdinalIgnoreCase)
+            : extra.GetStr("costType").Trim().Equals("LOCAL", StringComparison.OrdinalIgnoreCase)
+                || charges[0].GetStr("desc").Trim().StartsWith("Local Handling", StringComparison.OrdinalIgnoreCase);
+        return isLocal ? charges[0] : null;
+    }
 
     /// <summary>The suppliers this document has to be split into, in the order they appear.
     ///

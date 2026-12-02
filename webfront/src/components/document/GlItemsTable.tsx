@@ -18,6 +18,7 @@ export const GL_ACCOUNTS: Array<[string, string]> = [
 /** Short Text of a G/L account, as MIRO shows it (leading zeros ignored). */
 export const glName = (acct: unknown) =>
   GL_ACCOUNT_NAMES[String(acct ?? '').trim().replace(/^0+(?=\d{8})/, '')] || '';
+const isInputTaxAccount = (acct: unknown) => String(acct ?? '').trim().replace(/^0+/, '') === '11720000';
 // The accounts AP uses most first, then the whole chart of accounts.
 const GL_PICKER: Array<[string, string]> = [
   ...GL_ACCOUNTS,
@@ -38,6 +39,7 @@ export default function GlItemsTable({
   vendorOptions,
   mainVendor,
   title,
+  lockInputTaxCode,
 }: {
   module: string;
   items: GlItem[];
@@ -52,6 +54,7 @@ export default function GlItemsTable({
   mainVendor?: string;
   /** Heading override, e.g. which supplier's SAP document the rows shown belong to. */
   title?: string;
+  lockInputTaxCode?: boolean;
 }) {
   // Row whose G/L acct value help is open (SAP's F4 dialog).
   const [helpFor, setHelpFor] = useState<number | null>(null);
@@ -175,8 +178,8 @@ export default function GlItemsTable({
                           typo here is silently wrong money. The row arrives with a suggestion
                           (services 7%, duty exempt) that anyone can change. */}
                       <select
-                        value={g.taxCode || ''}
-                        disabled={posted}
+                        value={lockInputTaxCode && isInputTaxAccount(g.glAccount) ? 'V1' : g.taxCode || ''}
+                        disabled={posted || (lockInputTaxCode && isInputTaxAccount(g.glAccount))}
                         onChange={(e) => onEdit(i, 'taxCode', e.target.value)}
                       >
                         <option value="">— Select —</option>

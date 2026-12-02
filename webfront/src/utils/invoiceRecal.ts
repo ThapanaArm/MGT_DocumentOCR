@@ -1,5 +1,5 @@
 import type { DocLine, DocModel } from '../api/documents';
-import { isDutyRow } from '../constants/fields';
+import { isDutyRow, TAX_CODE_RATES } from '../constants/fields';
 
 export function invoiceNumber(value: unknown): number | undefined {
   const text = String(value ?? '').trim().replace(/[, ]/g, '');
@@ -12,6 +12,28 @@ const blank = (value: unknown) => String(value ?? '').trim() === '';
 const money = (amount: number) => Math.sign(amount) * Math.round((Math.abs(amount) + Number.EPSILON) * 100) / 100;
 const codeOf = (value: unknown) => String(value ?? '').trim().toUpperCase();
 const taxType = (line: DocLine) => isDutyRow(line) ? 'DUTY' : codeOf(line.extCode);
+
+export function taxRateForRow(row: Record<string, unknown>): number | undefined {
+  if (isDutyRow({ extCode: row.extCode, desc: row.label })
+    || /^customs fee$/i.test(String(row.label ?? '').trim())) return undefined;
+  return TAX_CODE_RATES.get(codeOf(row.taxCode));
+}
+
+export function fillTaxBaseAndRate(row: Record<string, unknown>): Record<string, unknown> {
+  const rate = taxRateForRow(row);
+  if (rate === undefined) return row;
+  const taxRate = String(rate);
+  if (rate === 0) return row.baseAmountAuto === true
+    ? { ...row, taxRate, baseAmount: '', baseAmountAuto: false }
+    : { ...row, taxRate };
+
+  const vat = blank(row.docCurrencyAmt) ? 0 : invoiceNumber(row.docCurrencyAmt);
+  const base = invoiceNumber(row.baseAmount);
+  const useCalculatedBase = row.baseAmountAuto === true || ((blank(row.baseAmount) || base === 0) && vat !== 0);
+  return useCalculatedBase && vat !== undefined
+    ? { ...row, taxRate, baseAmount: money(vat / (rate / 100)), baseAmountAuto: true }
+    : { ...row, taxRate };
+}
 
 export function invoiceRecalTotals(doc: DocModel, mainVendor: string) {
   const totals = new Map<string, { subTotal: number; vatAmount: number; whtAmount: number; duty: number; totalAmount: number }>();
@@ -94,11 +116,12 @@ export function recalculateInvoice(doc: DocModel, previous: DocModel, mainVendor
       const amountChanged = invoiceNumber(match.amount) !== invoiceNumber(original.amount);
       const vendorChanged = codeOf(match.extra?.vendorCode) !== codeOf(original.extra?.vendorCode);
       if (!amountChanged && !vendorChanged) return row;
-      return {
+      const next = {
         ...row,
         ...(amountChanged ? { [field]: match.amount } : {}),
         ...(vendorChanged ? { vendorCode: match.extra?.vendorCode ?? '' } : {}),
       };
+      return collection === 'taxItems' && doc.module === 'AP' && amountChanged ? fillTaxBaseAndRate(next) : next;
     });
   };
   refreshTaxRows('taxItems', 'VAT', 'docCurrencyAmt');
