@@ -61,7 +61,7 @@ import SupplierInvoicePayment from '../components/document/SupplierInvoicePaymen
 import { expectedPaymentDueDate, paymentDateForDisplay, paymentTermOptions } from '../utils/supplierInvoicePayment';
 import WhtTable from '../components/document/WhtTable';
 import IncomingInvoiceCard from '../components/document/IncomingInvoiceCard';
-import SapDocTabs, { screenTabs } from '../components/document/SapDocTabs';
+import SapDocTabs, { SAP_DELIVERY_COST_LABELS, screenTabs } from '../components/document/SapDocTabs';
 import DocumentBoxes, { hasDocumentFrames } from '../components/document/DocumentBoxes';
 import MappingCards from '../components/document/MappingCards';
 import ChatFixCard from '../components/document/ChatFixCard';
@@ -1236,6 +1236,8 @@ export default function DocumentPage() {
   const [lineExtraIdx, setLineExtraIdx] = useState<number | null>(null);
   const [postOpen, setPostOpen] = useState(false);
   const [supplierInvoiceReview, setSupplierInvoiceReview] = useState<SupplierInvoiceReview[] | null>(null);
+  const [selectableInvoices, setSelectableInvoices] = useState(false);
+  const [selectedInvoiceIndex, setSelectedInvoiceIndex] = useState<number | null>(null);
   // SAP's own words when it refused the document, shown inside the confirmation dialog.
   const [postError, setPostError] = useState<string | null>(null);
   const [posting, setPosting] = useState(false);
@@ -1665,6 +1667,7 @@ export default function DocumentPage() {
     && !isInventoryPoDoc(doc) && String(h.refDocType ?? '').trim() === '2';
   const supplierInvoiceVx = canChooseInvoiceTax && h.supplierInvoiceTaxMode === 'VX';
   const reviewSupplierInvoice = doc.module === 'AP';
+  const selectedInvoice = selectedInvoiceIndex === null ? undefined : supplierInvoiceReview?.[selectedInvoiceIndex];
   const invoicePaymentTerms = paymentTermOptions(masters?.paymentterms);
   const checkingInvoiceReview = reviewSupplierInvoice && postOpen && supplierInvoiceReview === null;
   const formatInvoiceReviewAmount = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -1803,14 +1806,20 @@ export default function DocumentPage() {
   const openPostReview = async () => {
     setPostError(null);
     setSupplierInvoiceReview(null);
+    setSelectableInvoices(false);
+    setSelectedInvoiceIndex(null);
     setPostOpen(true);
     if (!reviewSupplierInvoice) return;
     try {
       const saved = await runMap(true);
       if (!saved?.pass) throw new Error('บันทึกข้อมูลไม่สำเร็จ กรุณาตรวจผล Data Mapping');
-      const review = (await getPayload(doc.docId)).invoiceReview;
+      const preview = await getPayload(doc.docId);
+      const review = preview.invoiceReview;
       if (!review?.length) throw new Error('ไม่พบรายการ Supplier Invoice สำหรับตรวจสอบ');
       setSupplierInvoiceReview(review);
+      setSelectableInvoices(!!preview.selectableInvoices);
+      const pending = review.flatMap((invoice, index) => invoice.sapDocNo ? [] : [index]);
+      if (pending.length === 1) setSelectedInvoiceIndex(pending[0]);
     } catch (error) {
       setSupplierInvoiceReview([]);
       setPostError(error instanceof Error ? error.message : String(error));
@@ -1819,6 +1828,13 @@ export default function DocumentPage() {
 
   const confirmPost = () =>
     guard(async () => {
+      if (selectableInvoices && (!selectedInvoice || selectedInvoice.sapDocNo)) return;
+      const selection = selectableInvoices && selectedInvoice ? {
+        vendor: selectedInvoice.vendor,
+        reference: selectedInvoice.reference,
+        currency: selectedInvoice.currency,
+        amount: selectedInvoice.gross.toFixed(2),
+      } : undefined;
       setPosting(true);
       try {
         // The post endpoint builds its payload from the DATABASE, not from this screen, and the
@@ -1833,12 +1849,13 @@ export default function DocumentPage() {
         // Through the send queue: SAP takes one document at a time, oldest first, so two people
         // pressing Step 3 on the same purchase order no longer collide (ME/006).
         let toldPosition = -1;
+        setPostError(null);
         const r = await postToSapQueued(doc.docId, (s) => {
           if (s.status === 1 && s.position > 0 && s.position !== toldPosition) {
             toldPosition = s.position;
             showToast(`รอคิวส่ง SAP — มี ${s.position} เอกสารก่อนหน้า`, 'info');
           }
-        });
+        }, selection);
         setDoc(r.document);
         // SAP refusing the document comes back as 200 with success = false (the attempt is
         // logged either way). Showing that as "Created successfully" sent people looking for a
@@ -3461,6 +3478,44 @@ export default function DocumentPage() {
     <>
       <Steps current={posted ? 3 : 2} isMgt={isMgt} />
 
+      {!!doc.sapInvoices?.length && (
+        <section className="card" aria-label="เอกสารที่สร้างใน SAP">
+          <div className="card-b">
+            <h3>เอกสารที่สร้างใน SAP</h3>
+            <div className="tw">
+              <table style={{ minWidth: 'auto' }}>
+                <thead>
+                  <tr>
+                    <th>เลข Supplier Invoice</th>
+                    <th>ประเภท</th>
+                    <th>Vendor</th>
+                    <th>Reference</th>
+                    <th>ยอดเงิน</th>
+                    <th>ผลตอนส่ง</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {doc.sapInvoices.map(invoice => {
+                    const labels = invoice.conditions.map(code => SAP_DELIVERY_COST_LABELS[code.toUpperCase()] ?? code);
+                    if (invoice.hasGoodsItems) labels.push('Goods');
+                    return (
+                      <tr key={invoice.sapDocNo}>
+                        <td><b>{invoice.sapDocNo}</b></td>
+                        <td>{labels.length ? labels.join(' + ') : '—'}</td>
+                        <td>{invoice.vendor || '—'}</td>
+                        <td>{invoice.reference || '—'}</td>
+                        <td>{invoice.amount ? fmtAmt(invoice.amount) + ' ' + invoice.currency : '—'}</td>
+                        <td>{invoice.parked ? 'สร้าง Draft (Parked)' : 'สร้างเอกสารสำเร็จ'}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Map result panel */}
       {map &&
         (map.pass ? (
@@ -4667,6 +4722,27 @@ export default function DocumentPage() {
                       const due = expectedPaymentDueDate(review.baselineDate, termDescription);
                       return (
                       <Fragment key={index}>
+                        {selectableInvoices && (
+                          <tr>
+                            <th>Supplier Invoice</th>
+                            <td>
+                              {review.sapDocNo ? (
+                                <span>{review.vendor} / {review.reference} · SAP {review.sapDocNo}</span>
+                              ) : (
+                                <label>
+                                  <input
+                                    type="radio"
+                                    name="supplier-invoice-to-send"
+                                    checked={selectedInvoiceIndex === index}
+                                    onChange={() => { setSelectedInvoiceIndex(index); setPostError(null); }}
+                                    disabled={posting}
+                                  />
+                                  {' '}{review.vendor} / {review.reference}
+                                </label>
+                              )}
+                            </td>
+                          </tr>
+                        )}
                         <tr>
                           <th>ยอดใบแจ้งหนี้ {review.reference}</th>
                           <td><b>{formatInvoiceReviewAmount.format(review.gross)} {review.currency}</b></td>
@@ -4740,10 +4816,11 @@ export default function DocumentPage() {
                 <button
                   className="btn success"
                   onClick={confirmPost}
-                  disabled={sendBlockers.length > 0 || posting || (reviewSupplierInvoice && !supplierInvoiceReview?.length)}
+                  disabled={sendBlockers.length > 0 || posting || (reviewSupplierInvoice && !supplierInvoiceReview?.length)
+                    || (selectableInvoices && (!selectedInvoice || !!selectedInvoice.sapDocNo))}
                   title={sendBlockers.join(' · ')}
                 >
-                  {posting ? 'Sending…' : 'Confirm send to SAP'}
+                  {posting ? 'Sending…' : selectableInvoices ? 'Send selected invoice to SAP' : 'Confirm send to SAP'}
                 </button>
                 <button
                   className="btn"

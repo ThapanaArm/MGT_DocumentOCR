@@ -58,7 +58,11 @@ export function useDocumentEditor(user: string) {
         }),
       );
       if (res) {
-        setDoc(res.document);
+        setDoc(current => current?.docId === res.document.docId ? {
+          ...res.document,
+          sapDocNos: res.document.sapDocNos ?? current.sapDocNos,
+          sapInvoices: res.document.sapInvoices ?? current.sapInvoices,
+        } : res.document);
         setMap(res);
         if (!silent) {
           showToast(

@@ -1052,7 +1052,7 @@ public static class SupplierInvoicePayload
             + taxItems.Sum(i => Num(((Dictionary<string, object?>)i).Get("TaxAmount"))),
             2);
 
-    internal static object ReviewTotals(Dictionary<string, object?> payload)
+    internal static object ReviewTotals(Dictionary<string, object?> payload, string? sapDocNo)
     {
         List<object> Rows(string key) => payload.Get(key) as List<object> ?? [];
         var po = Rows("to_SuplrInvcItemPurOrdRef");
@@ -1065,6 +1065,8 @@ public static class SupplierInvoicePayload
         var gross = Num(payload.Get("InvoiceGrossAmount"));
         return new
         {
+            vendor = payload.GetStr("InvoicingParty"),
+            sapDocNo,
             reference = payload.GetStr("SupplierInvoiceIDByInvcgParty"),
             currency = payload.GetStr("DocumentCurrency"),
             gross,
