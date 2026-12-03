@@ -16,7 +16,8 @@ _to_delete/
 
 # scratch / build output (not part of the app)
 tmp/
-/sql
+/sql/*
+!/sql/50_sap_usd_thb_rate.sql
 /Claude outputs
 
 # Real API keys live here and must never be committed — GitHub push protection
@@ -30,3 +31,8 @@ tools/
 /reports
 # Local scratch / build output (incl. a copy of appsettings.json with real keys) -- never committed
 /outputs/
+
+# Local application configuration (may contain secrets)
+**/appsettings.json
+**/appsettings.*.json
+!**/appsettings.*.json.example

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type SetStateAction } from 'react';
 import { useAppState } from '../../../state/AppState';
 import { mapDocument, type DocModel, type MapEntry, type MapResult } from '../../../api/documents';
 import { num } from '../../../utils/format';
+import { fillTaxBaseAndRate, taxRateForRow } from '../../../utils/invoiceRecal';
 import { WHT_CODE_RATE } from '../../../constants/fields';
 
 /* =====================================================================
@@ -20,7 +21,23 @@ import { WHT_CODE_RATE } from '../../../constants/fields';
 export function useDocumentEditor(user: string) {
   const { guard, showToast } = useAppState();
 
-  const [doc, setDoc] = useState<DocModel | null>(null);
+  const [doc, setDocState] = useState<DocModel | null>(null);
+  // The SAP numbers (sapDocNos, deferredJvs) come only from GET /api/documents/:id. The mapping and
+  // save endpoints answer with the document WITHOUT them, so every re-map used to wipe the Deferred
+  // VAT JV numbers off the "Sent to SAP" box. They are carried over while it is the same document;
+  // a response that does carry them (the reload after posting) still replaces them.
+  const setDoc = useCallback((next: SetStateAction<DocModel | null>) => {
+    setDocState((prev) => {
+      const n = typeof next === 'function' ? (next as (p: DocModel | null) => DocModel | null)(prev) : next;
+      if (!n || !prev || n.docId !== prev.docId) return n;
+      return {
+        ...n,
+        supplierInvoiceCompanyCode: n.supplierInvoiceCompanyCode ?? prev.supplierInvoiceCompanyCode,
+        sapDocNos: n.sapDocNos ?? prev.sapDocNos,
+        deferredJvs: n.deferredJvs ?? prev.deferredJvs,
+      };
+    });
+  }, []);
   const [map, setMap] = useState<MapResult | null>(null);
   const [failed, setFailed] = useState(false);
   // true = the document was edited after the last mapping run. The last result stays on screen
@@ -47,7 +64,11 @@ export function useDocumentEditor(user: string) {
         }),
       );
       if (res) {
-        setDoc(res.document);
+        setDoc(current => current?.docId === res.document.docId ? {
+          ...res.document,
+          sapDocNos: res.document.sapDocNos ?? current.sapDocNos,
+          sapInvoices: res.document.sapInvoices ?? current.sapInvoices,
+        } : res.document);
         setMap(res);
         setMapStale(false);
         if (!silent) {
@@ -62,6 +83,7 @@ export function useDocumentEditor(user: string) {
           }
         }
       }
+      return res;
     },
     [doc, guard, showToast, user],
   );
@@ -113,11 +135,13 @@ export function useDocumentEditor(user: string) {
       items[i] = { ...items[i], [k]: v };
       return { ...d, header: { ...d.header, glItems: items } };
     });
-  const addGlItem = () =>
+  // Rows added here are marked manual: the backend sends them as G/L Account Items as keyed
+  // (Prepayment, Deferred input tax ...), next to the PO / delivery-cost lines it builds itself.
+  const addGlItem = (preset?: Record<string, any>) =>
     setDoc((d) => {
       if (!d) return d;
       const items = (d.header.glItems || []).slice();
-      items.push({ glAccount: '', drCr: '', amount: 0, taxCode: '', assignment: '', itemText: '', costCenter: '' });
+      items.push({ glAccount: '', drCr: '', amount: 0, taxCode: '', assignment: '', itemText: '', costCenter: '', manual: true, ...(preset || {}) });
       return { ...d, header: { ...d.header, glItems: items } };
     });
   const delGlItem = (i: number) =>
@@ -131,7 +155,17 @@ export function useDocumentEditor(user: string) {
     setDoc((d) => {
       if (!d) return d;
       const items = (d.header.taxItems || []).slice();
-      items[i] = { ...items[i], [k]: v };
+      const previous = items[i];
+      const row = { ...previous, [k]: v };
+      if (d.module === 'AP') {
+        if (k === 'baseAmount') row.baseAmountAuto = false;
+        if (k === 'taxCode' && previous && taxRateForRow(previous) !== undefined && taxRateForRow(row) === undefined) {
+          if (previous.baseAmountAuto === true) row.baseAmount = '';
+          row.baseAmountAuto = false;
+          row.taxRate = '';
+        }
+      }
+      items[i] = d.module === 'AP' && (k === 'taxCode' || k === 'docCurrencyAmt') ? fillTaxBaseAndRate(row) : row;
       return { ...d, header: { ...d.header, taxItems: items } };
     });
   const addTaxItem = () =>

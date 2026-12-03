@@ -1,10 +1,44 @@
 import { fmt, num } from '../../utils/format';
 import { TAX_CODES, isDutyRow } from '../../constants/fields';
+import { taxRateForRow } from '../../utils/invoiceRecal';
 
 /* Tax Data grid from the SAP "Enter Incoming Invoice · Tax" tab
    (header.taxItems). Columns: D/C, Tax Doc. Currency, Tax Code,
    TxValidFrm, Tax Rate. */
 export type TaxItem = Record<string, any>;
+
+const VAT_LABELS = { INPUT: 'Input VAT', DEFERRED: 'Deferred Input VAT', EXEMPT: 'Exempt VAT' } as const;
+const isDutyOrFee = (t: TaxItem) =>
+  isDutyRow({ extCode: t.extCode, desc: t.label }) || /^customs fee$/i.test(String(t.label ?? '').trim());
+
+function vatKindForCode(code: string): keyof typeof VAT_LABELS | undefined {
+  if (/^D[0-2]$/.test(code)) return 'DEFERRED';
+  if (/^V[0-4]$/.test(code)) return 'INPUT';
+  if (code === 'VX') return 'EXEMPT';
+}
+
+function linkedEdits(t: TaxItem, key: string, value: string): Array<[string, string]> {
+  if (isDutyOrFee(t)) return [[key, value]];
+  let code = String(t.taxCode ?? '').trim().toUpperCase();
+  if (key === 'taxKind') {
+    if (value !== 'INPUT' && value !== 'DEFERRED') return [];
+    // Only these rates have both a standard and a deferred SAP code.
+    if (code && !/^[VD][0-2]$/.test(code)) return [];
+    code = (value === 'DEFERRED' ? 'D' : 'V') + (code ? code[1] : '1');
+  } else if (key === 'taxCode') {
+    code = value.trim().toUpperCase();
+  } else {
+    return [[key, value]];
+  }
+
+  const kind = vatKindForCode(code);
+  if (!kind) {
+    return vatKindForCode(String(t.taxCode ?? '').trim().toUpperCase())
+      ? [['taxCode', code], ['taxKind', ''], ['label', '']]
+      : [['taxCode', code]];
+  }
+  return [['taxCode', code], ['taxKind', kind === 'EXEMPT' ? '' : kind], ['label', VAT_LABELS[kind]]];
+}
 
 export default function TaxDataTable({
   items,
@@ -12,15 +46,23 @@ export default function TaxDataTable({
   onEdit,
   onAdd,
   onDelete,
+  autoTaxRate,
   bare,
+  title = 'Tax Data',
 }: {
   items: TaxItem[];
   posted: boolean;
   onEdit: (i: number, key: string, value: string) => void;
   onAdd: () => void;
   onDelete: (i: number) => void;
+  autoTaxRate?: boolean;
   bare?: boolean; // render without the outer .card wrapper (for use inside a tabbed card)
+  title?: string;
 }) {
+  const edit = (i: number, key: string, value: string) => {
+    for (const [k, v] of linkedEdits(items[i] || {}, key, value)) onEdit(i, k, v);
+  };
+
   const total = items.reduce((a, t) => a + num(t.docCurrencyAmt), 0);
   const addBtn = !posted ? (
     <button className="btn sm" onClick={onAdd}>
@@ -32,7 +74,7 @@ export default function TaxDataTable({
     <div className={bare ? undefined : 'card'}>
       {!bare && (
         <div className="card-h">
-          <h2>Tax Data ({items.length})</h2>
+          <h2>{title} ({items.length})</h2>
           <div className="sp" />
           {addBtn}
         </div>
@@ -40,7 +82,7 @@ export default function TaxDataTable({
       <div className="card-b">
         {bare && (
           <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-            <p className="sec-title" style={{ margin: 0 }}>Tax Data</p>
+            <p className="sec-title" style={{ margin: 0 }}>{title}</p>
             {addBtn}
           </div>
         )}
@@ -66,13 +108,17 @@ export default function TaxDataTable({
             </thead>
             <tbody>
               {items.length ? (
-                items.map((t, i) => (
-                  <tr key={i}>
+                items.map((t, i) => {
+                  const code = String(t.taxCode ?? '').trim().toUpperCase();
+                  const dutyOrFee = isDutyOrFee(t);
+                  const vatKind = dutyOrFee ? undefined : vatKindForCode(code);
+                  const fixedRate = autoTaxRate && taxRateForRow(t) !== undefined;
+                  return <tr key={i}>
                     <td>
                       <input
-                        value={t.label || ''}
-                        readOnly={posted}
-                        onChange={(e) => onEdit(i, 'label', e.target.value)}
+                        value={vatKind ? VAT_LABELS[vatKind] : String(t.label ?? '')}
+                        readOnly={posted || Boolean(vatKind)}
+                        onChange={(e) => edit(i, 'label', e.target.value)}
                         placeholder="e.g. Input VAT, Import Duty"
                       />
                     </td>
@@ -99,9 +145,9 @@ export default function TaxDataTable({
                     </td>
                     <td>
                       <select
-                        value={t.taxCode || ''}
+                        value={code}
                         disabled={posted}
-                        onChange={(e) => onEdit(i, 'taxCode', e.target.value)}
+                        onChange={(e) => edit(i, 'taxCode', e.target.value)}
                       >
                         <option value="">— Select —</option>
                         {TAX_CODES.map(([code, label]) => (
@@ -117,17 +163,18 @@ export default function TaxDataTable({
                           A duty row (Excise Tax, Interior Tax, Import Duty) is not input VAT at
                           all — there is nothing to claim and nothing to defer — so it shows a dash
                           rather than an empty dropdown that reads as a field somebody forgot. */}
-                      {isDutyRow({ desc: t.label }) ? (
-                        <span className="muted" title="Duty is not input VAT — it has no input-tax type">
+                      {dutyOrFee || vatKind === 'EXEMPT' ? (
+                        <span className="muted" title="No input-tax type">
                           —
                         </span>
                       ) : (
                         <select
-                          value={t.taxKind || ''}
-                          disabled={posted}
-                          onChange={(e) => onEdit(i, 'taxKind', e.target.value)}
+                          value={vatKind ?? t.taxKind ?? ''}
+                          disabled={posted || (code !== '' && !/^[VD][0-2]$/.test(code))}
+                          title={/^V[34]$/.test(code) ? 'Select the Tax Code to change this tax type' : undefined}
+                          onChange={(e) => edit(i, 'taxKind', e.target.value)}
                         >
-                          <option value="">— Select —</option>
+                          <option value="" disabled>— Select —</option>
                           <option value="INPUT">Input tax</option>
                           <option value="DEFERRED">Deferred tax</option>
                         </select>
@@ -181,11 +228,9 @@ export default function TaxDataTable({
                     </td>
                     <td className="num">
                       <input
-                        defaultValue={fmt(t.baseAmount)}
+                        value={typeof t.baseAmount === 'number' ? fmt(t.baseAmount) : String(t.baseAmount ?? '')}
                         readOnly={posted}
-                        onFocus={(e) => (e.target.value = String(num(e.target.value)))}
-                        onBlur={(e) => (e.target.value = fmt(e.target.value))}
-                        onInput={(e) => onEdit(i, 'baseAmount', (e.target as HTMLInputElement).value)}
+                        onChange={(e) => onEdit(i, 'baseAmount', e.currentTarget.value)}
                       />
                     </td>
                     <td>
@@ -197,8 +242,8 @@ export default function TaxDataTable({
                     </td>
                     <td>
                       <input
-                        value={t.taxRate || ''}
-                        readOnly={posted}
+                        value={t.taxRate ?? ''}
+                        readOnly={posted || fixedRate}
                         onChange={(e) => onEdit(i, 'taxRate', e.target.value)}
                       />
                     </td>
@@ -209,8 +254,8 @@ export default function TaxDataTable({
                         </button>
                       )}
                     </td>
-                  </tr>
-                ))
+                  </tr>;
+                })
               ) : (
                 <tr>
                   <td colSpan={14} className="empty">
@@ -221,7 +266,7 @@ export default function TaxDataTable({
             </tbody>
             <tfoot>
               <tr className="totrow">
-                <td colSpan={2} style={{ textAlign: 'right' }}>Tax Total</td>
+                <td colSpan={2} style={{ textAlign: 'right' }}>{title === 'Tax Data' ? 'Tax Total' : 'ยอดภาษีตามใบกำกับ'}</td>
                 <td className="num">{fmt(total)}</td>
                 <td colSpan={11} />
               </tr>

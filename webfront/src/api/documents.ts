@@ -19,6 +19,17 @@ export interface DocLine {
 
 export type DocHeader = Record<string, any>;
 
+export interface SapInvoiceSubmission {
+  sapDocNo: string;
+  vendor: string;
+  reference: string;
+  amount: string;
+  currency: string;
+  parked: boolean;
+  conditions: string[];
+  hasGoodsItems: boolean;
+}
+
 export interface DocModel {
   docId: number;
   module: string;
@@ -37,8 +48,13 @@ export interface DocModel {
   costOut?: number | null;
   costCurrency?: string;
   apDocCategory?: string;
+  supplierInvoiceCompanyCode?: string;
   partnerCode?: string;
   sapDocNo?: string;
+  sapDocNos?: string[];
+  sapInvoices?: SapInvoiceSubmission[];
+  /** Deferred VAT JVs posted from this document: one per tax invoice. */
+  deferredJvs?: { reference: string; journalEntry: string; postedAt?: string; postedBy?: string }[];
   postedAt?: string;
   createdAt?: string;
   createdBy?: string;
@@ -127,6 +143,9 @@ export const sampleDocument = (body: {
 
 export const getDocument = (id: number) => api.get<DocModel>('/api/documents/' + id);
 
+export const saveDocumentDraft = (id: number, { header, lines }: Pick<DocModel, 'header' | 'lines'>) =>
+  api.put<DocModel>('/api/documents/' + id, { header, lines });
+
 export const reocrDocument = (id: number, ocr: string, user: string) =>
   api.post<DocModel>('/api/documents/' + id + '/reocr', { ocr, user });
 
@@ -143,14 +162,148 @@ export const learnMaterial = (
   body: { partnerCode?: string; extCode: string; extDesc: string; materialCode: string },
 ) => api.post('/api/documents/' + id + '/learn', body);
 
-export const getPayload = (id: number) =>
-  api.get<{ payload: Record<string, any> }>('/api/documents/' + id + '/payload');
+export type SupplierInvoiceReview = {
+  vendor: string;
+  sapDocNo?: string | null;
+  reference: string;
+  currency: string;
+  gross: number;
+  vat: number;
+  balance: number;
+  taxMode: string;
+  paymentTerms: string;
+  baselineDate: string;
+};
 
+export type InvoiceSelection = { vendor: string; reference: string; currency: string; amount: string };
+
+export type SupplierInvoicePaymentReadback = {
+  supplierInvoice: string;
+  paymentTerms: string;
+  baselineDate: string;
+  dueDates: string[];
+};
+
+export const getSupplierInvoicePayment = (id: number) =>
+  api.get<{ payments: SupplierInvoicePaymentReadback[] }>(`/api/documents/${id}/supplier-invoice-payment`);
+
+export const getPayload = (id: number) =>
+  api.get<{ payload: Record<string, any>; invoiceReview?: SupplierInvoiceReview[]; selectableInvoices?: boolean }>('/api/documents/' + id + '/payload');
+
+/* The post endpoint answers 200 even when SAP REFUSED the document: the attempt is logged either
+   way and `success` is what says whether a document now exists in SAP. `message` carries SAP's own
+   words when it does not. The screen has to read both — a refusal that is shown as success sends
+   the person off to look for a document that was never created. */
 export const postToSap = (id: number, user: string) =>
-  api.post<{ document: DocModel; simulated: boolean; sapDocNo: string }>(
-    '/api/documents/' + id + '/post',
-    { user },
+  api.post<{
+    document: DocModel;
+    success: boolean;
+    simulated: boolean;
+    sapDocNo: string;
+    endpoint?: string;
+    message?: string;
+  }>('/api/documents/' + id + '/post', { user });
+
+/* Step 3 send queue (sql/32_sap_post_queue.sql). SAP gets one document at a time, first come first
+   served. status: 1 Pending, 0 In process, 2 Completed, 9 Error. position = rows ahead of it. */
+export interface SapPostQueueStatus {
+  queueId: number;
+  docId: number;
+  module: string;
+  status: 0 | 1 | 2 | 9;
+  requestedBy: string;
+  requestedAt: string;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  attempts: number;
+  sapDocNos?: string | null;
+  resultMessage?: string | null;
+  resultJson?: string | null;
+  position: number;
+}
+
+export const enqueueSapPost = (id: number, selection?: InvoiceSelection) =>
+  api.post<SapPostQueueStatus>('/api/documents/' + id + '/post-queue' + (selection ? '/selected-invoice' : ''),
+    selection ? { selection } : {});
+export const getSapPostQueue = (id: number, queueId?: number) =>
+  api.get<SapPostQueueStatus | null>('/api/documents/' + id + '/post-queue' + (queueId ? '?queueId=' + queueId : ''));
+export const listSapPostQueue = (top = 50) =>
+  api.get<SapPostQueueStatus[]>('/api/sap-post-queue?top=' + top);
+
+/* Same answer as postToSap, but through the queue: waits its turn, then reads what the worker got
+   back from SAP. onWait is told the position while the document is still waiting. */
+export async function postToSapQueued(id: number, onWait?: (s: SapPostQueueStatus) => void, selection?: InvoiceSelection) {
+  let s = await enqueueSapPost(id, selection);
+  while (s.status === 1 || s.status === 0) {
+    onWait?.(s);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const next = await getSapPostQueue(id, s.queueId);
+    if (!next) break;
+    s = next;
+  }
+  let result: { success?: boolean; simulated?: boolean; sapDocNo?: string; endpoint?: string; message?: string } = {};
+  try { result = s.resultJson ? JSON.parse(s.resultJson) : {}; } catch { result = {}; }
+  const document = await getDocument(id);
+  return {
+    document,
+    success: s.status === 2 && result.success !== false,
+    simulated: !!result.simulated,
+    sapDocNo: result.sapDocNo || s.sapDocNos || '',
+    endpoint: result.endpoint,
+    message: result.message || s.resultMessage || undefined,
+  };
+}
+
+export interface PurchaseOrderReconciliationResult {
+  purchaseOrder: string;
+  goodsRows: number;
+  shippingRows: number;
+  goodsNotMatching: number;
+  shippingNotMatching: number;
+  warnings: string[];
+}
+
+/** Read the current SAP PO/GR/invoice state and append an AP reconciliation snapshot. */
+export const reconcilePurchaseOrder = (po: string, docId: number) =>
+  api.post<PurchaseOrderReconciliationResult>(
+    `/api/reconcile/purchase-order/${encodeURIComponent(po)}?docId=${docId}`,
   );
+
+export interface PurchaseOrderReconciliationBatchResult {
+  purchaseOrders: number;
+  results: Array<{
+    purchaseOrder: string;
+    docIds: number[];
+    goodsRows?: number;
+    shippingRows?: number;
+    goodsNotMatching?: number;
+    shippingNotMatching?: number;
+    warnings?: string[];
+    error?: string;
+  }>;
+}
+
+/** Capture reconciliation snapshots for every PO referenced by AP/II documents. */
+export const reconcileAllPurchaseOrders = () =>
+  api.post<PurchaseOrderReconciliationBatchResult>('/api/reconcile/run');
+
+/** Fills the empty Assignment / Text of the posted supplier invoices' journal entries
+ *  (Journal Entry - Change). One result per SAP supplier invoice of the document. */
+export const fillJournalEntryTexts = (id: number) =>
+  api.post<{ results: { supplierInvoice: string; fiscalYear: string; ok: boolean; message: string }[] }>(
+    '/api/documents/' + id + '/fill-je-texts', {});
+
+/** Posts the deferred-VAT transfer journal entries (one per tax invoice) straight to SAP. */
+export const postDeferredVatJv = (id: number, postingDate: string, force = false) =>
+  api.post<{
+    ok: boolean;
+    postingDate: string;
+    results: { reference: string; ok: boolean; accountingDocument: string; message: string }[];
+    notSent: string[];
+  }>('/api/documents/' + id + '/post-deferred-vat-jv', { postingDate, force });
+
+export const reopenDeletedApInvoice = (id: number, sapDocNo: string) =>
+  api.post<DocModel>('/api/documents/' + id + '/reopen-deleted-ap-invoice', { sapDocNo });
 
 /* Sales Order: one Sales Order PER DELIVERY DATE, all sent from this one document (replaces the
    old split into child documents). One entry per delivery-date group (key = date YYYY-MM-DD,

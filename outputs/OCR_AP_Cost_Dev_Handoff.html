@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OCR AP | คู่มือส่งมอบ Dev — Token และค่าใช้จ่าย</title>
+<style>
+:root{--ink:#172d3a;--muted:#4d626c;--teal:#076c67;--line:#cadcde;--paper:#fff;--wash:#f1f7f7}
+*{box-sizing:border-box}body{margin:0;background:#edf4f4;color:var(--ink);font:16px/1.65 "Leelawadee UI",Tahoma,sans-serif}
+main{max-width:1070px;margin:30px auto;padding:42px 56px;background:var(--paper);border:1px solid var(--line);border-radius:16px}
+h1,h2,h3{line-height:1.35}h1{font-size:39px;margin:8px 0 12px}h2{font-size:26px;margin:42px 0 15px;padding-top:16px;border-top:2px solid var(--teal)}h3{font-size:19px;margin:24px 0 8px}p{margin:8px 0 12px}li{margin:5px 0}
+header{background:#e7f4f1;padding:22px 26px;border-left:5px solid var(--teal);border-radius:8px}.eyebrow{font-weight:700;color:var(--teal);margin:0}.sub,figcaption,small{color:var(--muted)}
+nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:17px}a{color:#075e70}code{font-family:Consolas,monospace;font-size:.9em;color:#124e55;overflow-wrap:anywhere}pre{padding:13px 16px;background:var(--wash);border-radius:8px;overflow:auto;white-space:pre-wrap}
+figure{margin:14px 0}svg{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:10px;background:#f8fbfb}figcaption{margin:7px 0;font-size:14px}
+table{border-collapse:collapse;width:100%;margin:12px 0 19px}th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}thead th{background:#e5f0ef}tbody tr:nth-child(even){background:#f7fafb}.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.note{padding:10px 14px;background:var(--wash);border-left:4px solid var(--teal)}.status{font-weight:700}.done{color:#086046}.pending{color:#8a4c13}
+@media(max-width:650px){main{margin:0;padding:22px 16px;border:0}h1{font-size:29px}table{font-size:14px}th,td{padding:6px}}
+@media print{body{background:#fff;font-size:11pt}main{margin:0;padding:0;border:0;max-width:none}nav{display:none}thead{display:table-header-group}tr,figure,pre{break-inside:avoid}h2,h3{break-after:avoid}header,td,th,svg,pre{print-color-adjust:exact;-webkit-print-color-adjust:exact}@page{size:A4;margin:15mm}}
+</style>
+</head>
+<body><main>
+<header>
+<p class="eyebrow">MGT-IT · คู่มือส่งมอบ Dev · 27 พฤศจิกายน 2026</p>
+<h1>OCR AP — Token และค่าใช้จ่าย</h1>
+<p>ใช้สำหรับตรวจการอ่าน OCR ของ MGT และ GLC ตั้งแต่รับไฟล์ เปิดงาน OCR เรียก Gemini คิด USD/THB จนถึงสรุปรายวัน รายไฟล์ และรายหน้า</p>
+<p class="sub">ตัวอย่างอ้างอิง GLC AP วันที่ 19–27 พ.ย. 2026 · โค้ดอ้างอิง branch <code>feature/glc-ap-invoice</code> ที่ HEAD <code>477aa7f</code> ใน workspace ระหว่างจัดทำ</p>
+</header>
+<nav aria-label="สารบัญ"><a href="#flow">Flow</a><a href="#model">ER Diagram</a><a href="#formula">สูตรคำนวณ</a><a href="#sql">คู่มือ SQL</a><a href="#cases">ปัญหาและผลแก้ไข</a><a href="#qa">เกณฑ์ตรวจรับ</a></nav>
+
+<section id="flow"><h2>1. Flow ตั้งแต่รับไฟล์จนถึงรายงาน</h2>
+<figure>
+<svg viewBox="0 0 920 350" role="img" aria-label="Flow จากรับไฟล์หรือ Re-read ผ่าน JobLog และ Gemini ไปยังรายงาน USD และ THB">
+<defs><marker id="flow-arrow" markerWidth="9" markerHeight="9" refX="8" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8z" fill="#397575"/></marker></defs>
+<g fill="#e5f2ef" stroke="#468782" stroke-width="1.5">
+<rect x="32" y="36" width="250" height="66" rx="9"/><rect x="335" y="36" width="250" height="66" rx="9"/><rect x="638" y="36" width="250" height="66" rx="9"/>
+<rect x="638" y="144" width="250" height="66" rx="9"/><rect x="335" y="144" width="250" height="66" rx="9"/><rect x="32" y="144" width="250" height="66" rx="9"/>
+<rect x="32" y="256" width="250" height="66" rx="9"/><rect x="335" y="256" width="250" height="66" rx="9"/><rect x="638" y="256" width="250" height="66" rx="9"/>
+</g>
+<g fill="none" stroke="#397575" stroke-width="2" marker-end="url(#flow-arrow)">
+<path d="M282 69 H329"/><path d="M585 69 H632"/><path d="M763 102 V139"/><path d="M638 177 H591"/><path d="M335 177 H288"/><path d="M157 210 V251"/><path d="M282 289 H329"/><path d="M585 289 H632"/>
+</g>
+<g text-anchor="middle" fill="#183b44" font-family="Leelawadee UI,Tahoma,sans-serif" font-size="17">
+<text x="157" y="63">อัปโหลด AP / Re-read</text><text x="157" y="85" font-size="14">ไฟล์เดียวหรือ Batch</text>
+<text x="460" y="63">เปิดงาน OCR</text><text x="460" y="85" font-size="14">JobId และ DocId เมื่อสร้างแล้ว</text>
+<text x="763" y="63">ส่งหน้าที่เลือกเข้า Gemini</text><text x="763" y="85" font-size="14">อ่านครั้งแรก · retry · fallback</text>
+<text x="763" y="171">เก็บผลราย Request</text><text x="763" y="193" font-size="14">Token · Pages · Model · Outcome</text>
+<text x="460" y="171">คำนวณ USD ต่อ Request</text><text x="460" y="193" font-size="14">Stored · Recalc · ส่วนต่าง</text>
+<text x="157" y="171">เลือกยอด USD ต่อ Job</text><text x="157" y="193" font-size="14">Request Log หรือ JobLog</text>
+<text x="157" y="282">ใช้เรต SAP ตามวันใช้งาน</text><text x="157" y="304" font-size="14">เมื่อมีเรตที่ยืนยันแล้ว</text>
+<text x="460" y="282">รวมยอด USD / THB</text><text x="460" y="304" font-size="14">รวม Token และนับหน้าแยก</text>
+<text x="763" y="282">รายงาน MGT / GLC</text><text x="763" y="304" font-size="14">รายวัน · รายไฟล์ · รายหน้า</text>
+</g></svg>
+<figcaption>ค่า USD ยังคำนวณได้เมื่อไม่มีเรต SAP ส่วน THB จะมีค่าเมื่อพบเรตของรายการที่นำมาคิด</figcaption>
+</figure>
+<ol>
+<li><strong>รับไฟล์และเปิดงาน</strong> — เอกสารต้นทางเป็นชุด Invoice/PO หรือ Shipping Form พร้อมใบแนบ เช่น ค่าขนส่ง ประกัน ภาษี และศุลกากร การอัปเดี่ยวหรือแบบ Batch อาจสร้าง Job ก่อนมี <code>DocId</code> และระบบอาจจำแนกจาก AP ไป <code>II</code> ภายหลัง แสดงยอด II แยกเมื่อตรวจเส้นทางเอกสาร</li>
+<li><strong>เลือกหน้าและเรียก Gemini</strong> — บันทึกหน้าต้นฉบับ รูปแบบการอ่าน และ attempt ทั้งอ่านแรก อ่านซ้ำ หรือ retry/fallback หนึ่ง Job อาจมีหลาย request ฟังก์ชัน <code>GeminiRequest.SendAsync</code> สร้าง <code>RequestId</code> และอ่าน <code>usageMetadata</code> จากผลตอบกลับ ส่วน Recal ตามข้อกำหนดต้องใช้ 0 Gemini requests และ 0 Token</li>
+<li><strong>เก็บผลและต้นทุน</strong> — <code>RecordGeminiRequestAsync</code> ลงข้อมูลระดับ request ส่วน <code>JobLog</code> เก็บเวลารอบอ่าน สถานะ Token และต้นทุนระดับงาน เมื่อ log ราย request เขียนไม่สำเร็จ ให้หา <code>[GeminiUsage] ... could not be logged</code> ใน application log ของ instance ที่ใช้งาน</li>
+<li><strong>แยกตัวเลขตามความหมาย</strong> — ไฟล์อัปโหลดนับจากหลักฐานรับไฟล์/Batch, เอกสารสร้างนับจาก <code>Document</code>, งานอ่านนับจาก <code>JobId</code>, requests นับจาก <code>RequestId</code>, จำนวนครั้งอ่านหน้านับจาก <code>RequestId + PageNumber</code> เอกสารที่ถูก Re-read สามารถมีค่าใช้จ่ายในวันหลังจากอัปโหลดได้</li>
+<li><strong>แยกบริษัทและสภาพแวดล้อม</strong> — เปิดฐานของ MGT หรือ GLC ตามที่ต้องการ และตรวจ <code>SalesOrg</code> หากมีข้อมูลย้อนหลังข้ามบริษัท ตรวจ <code>EnvironmentName</code> เมื่อ DEV/PRD ใช้ฐานร่วมกัน รายงานที่แนบปิดการใช้ยอดสำรองจาก JobLog เมื่อกรอง Environment เพราะ JobLog ใน schema นี้ไม่มีคอลัมน์ดังกล่าว</li>
+</ol></section>
+
+<section id="model"><h2>2. ER Diagram และพจนานุกรมข้อมูล</h2>
+<figure>
+<svg viewBox="0 0 920 414" role="img" aria-label="ER Diagram แสดง Document, OcrJob, JobLog, GeminiRequestLog, RequestPage และ Daily FX">
+<g fill="#eaf4f2" stroke="#468782" stroke-width="1.5">
+<rect x="30" y="32" width="242" height="92" rx="8"/><rect x="339" y="32" width="242" height="92" rx="8"/><rect x="648" y="32" width="242" height="92" rx="8"/>
+<rect x="339" y="182" width="242" height="124" rx="8"/><rect x="30" y="182" width="242" height="100" rx="8"/><rect x="648" y="182" width="242" height="100" rx="8"/>
+</g>
+<g stroke="#397575" stroke-width="2" stroke-dasharray="5 4" fill="none">
+<path d="M272 84 H339"/><path d="M581 84 H648"/><path d="M420 124 V182"/><path d="M760 124 V162 H528 V182"/><path d="M272 231 H339"/><path d="M581 231 H648"/>
+</g>
+<g fill="#0c4549" font-family="Consolas,monospace" font-size="17" font-weight="bold">
+<text x="45" y="58">ocr.OcrJob</text><text x="354" y="58">ocr.Document</text><text x="663" y="58">ocr.JobLog</text>
+<text x="354" y="209">ocr.GeminiRequestLog</text><text x="45" y="209">Daily FX</text><text x="663" y="209">RequestPage</text>
+</g>
+<g fill="#243c48" font-family="Consolas,monospace" font-size="14">
+<text x="45" y="83">PK JobId · BatchId</text><text x="45" y="106">ResultDocId · Status</text>
+<text x="354" y="83">PK DocId · SalesOrg</text><text x="354" y="106">Module · CreatedAt</text>
+<text x="663" y="83">PK JobId · DocId</text><text x="663" y="106">StartedAt · Tokens · Cost</text>
+<text x="354" y="234">PK RequestId · JobId/DocId</text><text x="354" y="257">Pages · Tokens · Rates</text><text x="354" y="280">StartedUtc · CostUsd_Stored</text>
+<text x="45" y="234">RateDate · ThbPerUsd</text><text x="45" y="257">SAP rate for handoff query</text>
+<text x="663" y="234">RequestId + PageNumber</text><text x="663" y="257">Derived from PageNumbers</text>
+<text x="277" y="77" font-size="10">0..N : 0..1</text><text x="586" y="77" font-size="10">0..1 : 0..N</text><text x="365" y="152" font-size="12">DocId*</text><text x="550" y="153" font-size="12">JobId · 0..1 : 0..N</text>
+<text x="280" y="223">0..1:N</text><text x="594" y="223">1:0..N</text>
+</g>
+<g fill="#3a515d" font-family="Leelawadee UI,Tahoma,sans-serif" font-size="16">
+<text x="30" y="341">* View เชื่อม Request → JobLog ด้วย JobId แล้วเลือก DocId และ Module จาก JobLog ก่อน</text>
+<text x="30" y="369">เส้นประแสดงความสัมพันธ์สำหรับการติดตามงาน · JobId ของ Batch กับ JobId ของ JobLog อยู่คนละตาราง</text>
+<text x="30" y="397">Daily FX เชื่อมด้วยวันที่อ่านตามเวลาไทย · RequestPage คำนวณตอนออกรายงาน</text>
+</g>
+</svg><figcaption>ER Diagram แสดงความสัมพันธ์เชิงข้อมูลและแยกตารางจริงออกจากชุดข้อมูลที่คำนวณในรายงาน</figcaption>
+</figure>
+<table>
+<thead><tr><th>ตาราง / View</th><th>คีย์และบทบาท</th></tr></thead>
+<tbody>
+<tr><td><code>ocr.Document</code></td><td><code>DocId</code> เป็น PK ใช้ <code>Module</code>, <code>SalesOrg</code>, <code>CreatedAt</code>, <code>FileName</code> และข้อมูล OCR ระดับเอกสาร ใช้นับเฉพาะไฟล์ที่สร้างเอกสารสำเร็จในฐาน</td></tr>
+<tr><td><code>ocr.OcrJob</code></td><td>งาน Batch ใช้ <code>BatchId</code> และ <code>ResultDocId</code> ตามจากคิวไปยังเอกสาร ใช้ประกอบการตรวจจำนวนไฟล์ใน Batch</td></tr>
+<tr><td><code>ocr.JobLog</code></td><td><code>JobId</code> เป็น PK ใช้ <code>DocId</code>, <code>JobType</code>, <code>Provider</code>, <code>Status</code>, <code>StartedAt</code>, <code>TokensIn/Out</code>, <code>Cost</code> และ <code>CostCurrency</code> ยอดระดับงานอาจมีแม้ request log ว่าง</td></tr>
+<tr><td><code>ocr.GeminiRequestLog</code></td><td><code>RequestId</code> เป็น PK ส่วน <code>JobId</code> และ <code>DocId</code> ว่างได้ เก็บ operation, attempt, เลขหน้า JSON, usage, อัตรา, เวลา UTC และ <code>CostUsd_Stored</code></td></tr>
+<tr><td><code>ocr.vGeminiRequestCost</code></td><td>รวม <code>GeminiRequestLog</code> กับ <code>JobLog</code> คำนวณวันที่ไทย / Pacific, Token รวม และ <code>CostUsd_Recalc</code> ชื่อ <code>CostThb_Recalc</code> ใน View นี้อิงเรต BOT ของสาขาที่ตรวจ</td></tr>
+<tr><td><code>ocr.vGeminiFileUsage</code><br><code>ocr.vGeminiPageUsage</code><br><code>ocr.vGeminiDailyUsage</code></td><td>View มาตรฐานระดับไฟล์ หน้า และวัน โดย View รายวันใช้ <code>GoogleUsageDate</code> ตาม Pacific ส่วน SQL ส่งมอบใช้ <code>ThaiUsageDate</code> รายงานหน้าจะแตก <code>PageNumbers</code> ด้วย <code>OPENJSON</code></td></tr>
+<tr><td><code>ocr.BotUsdThbReferenceRate</code><br>เรต SAP ใน SQL ส่งมอบ</td><td>ตาราง BOT ใช้ใน View เดิม ส่วน SQL ที่แนบให้เรต SAP ผ่าน <code>@SapRatesJson</code> และเก็บใน temp table ใช้ <code>RateDate</code> จับคู่วันที่ไทย การดึงจาก SAP อัตโนมัติยังต้องยืนยันบนแต่ละ environment</td></tr>
+</tbody></table></section>
+
+<section id="formula"><h2>3. สูตรคำนวณและกติกาป้องกันยอดซ้ำ</h2>
+<pre><code>TotalTokens = InputTokens + OutputTokens + ThinkingTokens
+
+RequestUSD = (
+    (InputTokens - CachedInputTokens) × InputRate
+    + CachedInputTokens × CachedRate
+    + (OutputTokens + ThinkingTokens) × OutputRate
+) ÷ 1,000,000
+
+CostDiff = CostUsd_Recalc - CostUsd_Stored
+THB = USD × SAP THB per USD ของวันที่ใช้งาน</code></pre>
+<ul>
+<li><strong>Cache</strong> เป็นส่วนหนึ่งของ Input จึงแยกราคาโดยไม่บวกจำนวน Cached ซ้ำ ใช้อัตราที่ติดมากับแต่ละ request เพื่อเทียบย้อนหลัง ค่าจากระบบนี้เป็นค่าที่คำนวณจาก log การกระทบยอดบิลผู้ให้บริการเป็นการตรวจอีกขั้น</li>
+<li><strong>Stored เท่ากับ Recalc</strong> เกิดได้ตามปกติเมื่อทั้งสองใช้ usage และเรตเดียวกัน หากต้องการรู้ว่า Re-read ประหยัดลงหรือไม่ ให้เทียบ Request/Job คนละรอบ พร้อมจำนวนหน้าและ retry โดยเฉพาะ <code>ocr.supporting</code> และกลุ่ม <code>ocr.customs.*</code> ประเด็น Stamp ต้องดูหน้าและ operation จริงก่อนสรุปว่าเรียกซ้ำโดยไม่จำเป็น</li>
+<li><strong>เลือกราคาแหล่งเดียวต่อ <code>JobId</code></strong> ใช้ Recalc หรือ Stored ราย request เมื่อ request ที่บันทึกไว้มี USD ครบ หากไม่มี request หรือบาง request ขาด USD และ JobLog มีต้นทุน USD ให้ใช้ยอดทั้งงานจาก JobLog และตัดยอด request ของงานนั้นออกจากยอดรวม เก็บ request ไว้ดู Token และหน้าได้ตามเดิม</li>
+<li><strong>ข้อจำกัดความครบของ log</strong> งานที่มี request และราคาในทุกแถวที่พบอาจยังมี request ที่ไม่ถูกเขียนลงฐาน ให้ตรวจเทียบกับ log ฝั่ง API หากยอดสองระดับต่างกัน กรณี <code>JobId</code> ว่าง ให้ตรวจราย request แยก เพราะจับคู่เพื่อตัดยอดซ้ำระดับงานไม่ได้</li>
+<li><strong>จำนวนครั้งอ่านหน้า</strong> นับหน้าไม่ซ้ำภายใน request เดียว เมื่ออีก request ส่งหน้าเดิมให้นับเพิ่มหนึ่งครั้ง หาก request ครอบคลุมหลายหน้า ให้หาร Token/ต้นทุนเท่า ๆ กันเพื่อประมาณรายหน้า งานที่มีเพียง JobLog ยืนยัน Token แยกประเภทและเลขหน้าราย request ไม่ได้</li>
+<li><strong>ช่วงเวลา</strong> ยอดระดับ request ลงวันที่เรียกตามเวลาไทย ค่า fallback ทั้งงานลงวันที่เริ่มงาน ใน SQL นี้ให้ตรวจ <code>@JobTimeZone</code> ให้ตรงเวลาท้องถิ่นของ SQL Server ที่เขียน <code>StartedAt</code> และ <code>CreatedAt</code> หากงานข้ามคืน script จะตัดสินแหล่งค่า USD ด้วย request ของ JobId ทั้งประวัติ การนับไฟล์รายวันและการนับต้นทุนรายวันจึงอาจใช้คนละวันสำหรับไฟล์เดียวกัน</li>
+<li><strong>ค่าเฉลี่ย</strong> ค่าเฉลี่ยต่อ Token ใช้ USD หรือ THB ของ request ที่มีทั้งราคาและ Token หารด้วย Token ของชุดเดียวกัน ค่าเฉลี่ยต่อไฟล์คำนวณหลังรวมยอดตาม <code>DocId</code> ชื่อ <code>Known</code> ระบุว่าสถิติอาจมีเพียงยอดบางส่วนของไฟล์ ดูตัวนับข้อมูลขาดประกอบ</li>
+</ul></section>
+
+<section id="sql"><h2>4. คู่มือ SQL สำหรับ Dev</h2>
+<p><strong>เริ่มที่ <a href="OCR_AP_Cost_Runbook.sql"><code>OCR_AP_Cost_Runbook.sql</code></a></strong> ในชุดส่งมอบ เปิดใน SSMS แล้วเลือก GLC หรือ MGT ที่บรรทัด <code>USE</code> ตั้ง <code>@DateFrom</code> และ <code>@DateTo</code> แบบรวมวันสิ้นสุด ตั้ง <code>@DocId = NULL</code> เพื่อดูทุกเอกสาร และ <code>@IncludeII = 0</code> สำหรับ AP เท่านั้น สคริปต์อ่านข้อมูลธุรกรรมและสร้างเฉพาะ temp tables ของ session</p>
+<table>
+<thead><tr><th>ผลลัพธ์ของสคริปต์</th><th>ใช้ตรวจ</th></tr></thead>
+<tbody>
+<tr><td>1. Daily report</td><td>ทุกวันในช่วงที่เลือก ยอดแยก request/fallback, ต้นทุน USD/THB ที่ตรวจสอบได้ และตัวนับข้อมูลขาด</td></tr>
+<tr><td>2. Per request</td><td>ค่าจริงจาก log, ประเภท Token, เลขหน้า, attempt, USD Stored/Recalc และ flag เมื่อยอด USD ถูกแทนด้วย JobLog ในรายงานรวม</td></tr>
+<tr><td>3. Per file</td><td>ยอด Token จาก Request Log และยอด USD/THB ระดับ <code>DocId</code> ในช่วงที่เลือก</td></tr>
+<tr><td>4. Per page</td><td><code>TimesSent</code>, Token และ USD/THB ประมาณการต่อหน้า พร้อมเฉลี่ย/ต่ำสุด/สูงสุดต่อครั้งใน USD ยอดหน้านี้มาจาก request เพื่อการวิเคราะห์และอาจต่างจากยอดรวมเมื่อรายงานเลือกใช้ JobLog</td></tr>
+<tr><td>5. Coverage gaps by job</td><td>งานไม่มี request หรือ request ขาดราคา พร้อม Token และ Cost ระดับงานสำหรับตรวจหลักฐาน</td></tr>
+<tr><td>6. Module / Operation</td><td>แยกตามวัน Environment, Module และ Operation เพื่อเช็กวันที่มี log แต่อยู่นอก AP OCR</td></tr>
+<tr><td>7. Period summary</td><td>ยอดรวมตามโมดูล ค่าเฉลี่ย/ต่ำสุด/สูงสุดต่อไฟล์ของยอดที่ทราบ และค่าใช้จ่ายต่อ Token ของ request ที่เข้าเกณฑ์</td></tr>
+</tbody></table>
+<h3>SQL ต้นทางใน repository</h3>
+<p>ชุด ZIP มีสำเนา SQL ต้นทางใน <code>reference_sql/</code> สำหรับเทียบ schema และสูตร หากต้องติดตั้งหรือปรับ View ให้ตรวจจาก branch เป้าหมายและ deployment ของฐานนั้นก่อนใช้ DDL</p>
+<table>
+<thead><tr><th>ไฟล์</th><th>หน้าที่</th></tr></thead>
+<tbody>
+<tr><td><code>01_schema.sql</code>, <code>06_tokens.sql</code></td><td>schema พื้นฐานและคอลัมน์ OCR Token ของเอกสาร</td></tr>
+<tr><td><code>09_ocr_cost.sql</code>, <code>10_ocr_cost_split.sql</code></td><td>คอลัมน์ค่า OCR และค่าต้นทุนแยกตามประเภทที่รองรับใน schema</td></tr>
+<tr><td><code>29_job_log.sql</code>, <code>30_job_cost_view.sql</code></td><td><code>JobLog</code>, <code>vJobTimeline</code>, <code>vJobCostDaily</code> และ <code>vOcrJobCost</code> สำหรับมุมมองระดับงานและ Batch</td></tr>
+<tr><td><code>33_ap_ocr_page_cost.sql</code>, <code>33_ap_ocr_usage_report.sql</code></td><td>รายงาน AP รุ่นเดิมที่ใช้ค่าและจำนวนหน้าในระดับเอกสาร อย่าสับสนค่าเฉลี่ยต่อหน้าของรายงานเดิมกับ page reads จาก JSON</td></tr>
+<tr><td><code>49_gemini_usage.sql</code></td><td>สร้าง Request Log, ตารางเรต BOT และ View ระดับ request/file/page/day มี <code>JobLog</code> เป็น prerequisite</td></tr>
+<tr><td><code>report_ocr_cost_mgt_glc_ap_so.sql</code></td><td>รายงานเปรียบเทียบ MGT/GLC และ AP/SO ฉบับก่อนหน้า เก็บเป็นตัวอ้างอิง ส่วนรายงานช่วง 19–27 ให้ใช้สคริปต์ส่งมอบด้านบน</td></tr>
+</tbody></table>
+<p><strong>จุดเชื่อมใน Backend</strong> — <code>DocumentIngestService.cs</code> เปิดงานและบันทึกผล, <code>GeminiOcr.cs</code> เลือกหน้ากับ operation, <code>GeminiRequest.cs</code> เรียก API และอ่าน usage, <code>GeminiRequestUsage.cs</code> เก็บข้อมูลและราคา, <code>JobLogRepository.cs</code> เขียน log และ <code>Program.cs</code> ผูก <code>GeminiUsageSink</code> กับ repository</p>
+</section>
+
+<section id="cases"><h2>5. ปัญหาที่เจอและสถานะ</h2>
+<table>
+<thead><tr><th>ปัญหาและหลักฐาน</th><th>ผลที่แก้แล้ว / งานคงค้าง</th></tr></thead>
+<tbody>
+<tr><td>รายงานแบบ Request Log แสดงแค่วันพบ log และตกค่าใช้จ่ายวันที่ 19 พ.ย. ทั้งที่ GLC มี 15 งาน OCR</td><td><span class="status done">แก้ใน SQL</span> เพิ่มปฏิทินทุกวันและใช้ <code>JobLog</code> เป็นแหล่งสำรอง วันที่ 19 ใช้ค่า USD จาก 14 งาน รวม <strong>0.559100 USD</strong> อีก 1 งานยังไม่มี USD</td></tr>
+<tr><td><code>NULL + 0.559100</code> ทำให้ <code>TotalKnownUsd</code> ของวันที่ 19 เป็น <code>NULL</code></td><td><span class="status done">แก้ใน SQL</span> รวมจากรายการต้นทุนที่เลือกแล้วด้วย <code>SUM</code> ยอดจากแหล่งเดียวจึงแสดงได้ วันที่ไม่พบ USD ทั้งสองแหล่งยังแสดง <code>NULL</code></td></tr>
+<tr><td>วันที่ 23–27 บางวันมี Request Log และ JobLog ของงานเดียวกัน</td><td><span class="status done">แก้กติกาใน SQL</span> เลือก USD ระดับ request หรือระดับงานด้วย <code>JobId</code> และแสดงแหล่งที่มาของยอด แถวที่ไม่มีคีย์เชื่อมยังต้องตรวจรายการจริงหากสงสัยว่ายอดซ้ำ</td></tr>
+<tr><td>วันที่ 20–22 และ 25 พ.ย. จาก GLC ที่ตรวจไม่พบเอกสาร AP, งาน AP OCR หรือ Gemini Request Log</td><td><span class="status pending">รอตรวจต้นทาง</span> ตามจากชื่อไฟล์, <code>DocId</code>, โมดูล II, environment และฐานที่ API ใช้ หากผู้ใช้ยืนยันว่ามีอัปโหลดในวันดังกล่าว</td></tr>
+<tr><td>MGT AP วันที่ 26 พ.ย. พบ USD จาก JobLog ตามตัวกรองเดิม 7 เอกสาร รวม <strong>0.215300 USD</strong> แต่ไม่พบ Request Log</td><td><span class="status done">มีทางอ่านค่าใช้จ่ายย้อนหลัง</span> จาก JobLog แล้ว ส่วนจำนวนไฟล์ทั้งหมด รายหน้า และสาเหตุที่ Request Log ขาดยังต้องตรวจ API version และ application log</td></tr>
+<tr><td>เรต THB ใน View เดิมอิง BOT และผลที่ตรวจยังขาดเรต SAP</td><td><span class="status pending">รอยืนยัน SAP อัตโนมัติ</span> คู่มือนี้เตรียมช่องให้เรต SAP ที่ตรวจยืนยันแล้วเพื่อทดสอบ THB และแสดงตัวนับเรตที่ขาด รายงานยังไม่ยืนยันว่ามีการ sync เรต SAP อัตโนมัติบน DEV/PRD</td></tr>
+<tr><td>หน้า Stamp/Shipping และการเรียกซ้ำ อาจเพิ่ม Token</td><td><span class="status pending">รอยืนยันจาก request จริง</span> ใช้ผลชุด 2 และ 4 ไล่ <code>Operation</code>, <code>Attempt</code> และ <code>PageNumbers</code> การแก้รายงานไม่ได้ลดจำนวนครั้งที่ระบบเรียก API</td></tr>
+</tbody></table>
+<h3>ผลอ้างอิงสำหรับ GLC AP</h3>
+<table>
+<thead><tr><th>วันที่</th><th class="num">งาน OCR</th><th class="num">Requests ที่มี log</th><th class="num">Token จาก Request Log</th><th class="num">ครั้งอ่านหน้าที่ทราบ</th><th class="num">USD ที่ตรวจสอบได้</th></tr></thead>
+<tbody>
+<tr><td>19 พ.ย.</td><td class="num">15</td><td class="num">0</td><td class="num">—</td><td class="num">—</td><td class="num">0.55910000</td></tr>
+<tr><td>20–22 พ.ย.</td><td class="num">0</td><td class="num">0</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+<tr><td>23 พ.ย.</td><td class="num">3</td><td class="num">3</td><td class="num">56,219</td><td class="num">19</td><td class="num">0.16322425</td></tr>
+<tr><td>24 พ.ย.</td><td class="num">16</td><td class="num">48</td><td class="num">815,124</td><td class="num">332</td><td class="num">1.37596695</td></tr>
+<tr><td>25 พ.ย.</td><td class="num">0</td><td class="num">0</td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+<tr><td>26 พ.ย.</td><td class="num">15</td><td class="num">27</td><td class="num">373,465</td><td class="num">133</td><td class="num">0.68243370</td></tr>
+<tr><td>27 พ.ย.</td><td class="num">4</td><td class="num">12</td><td class="num">177,204</td><td class="num">67</td><td class="num">0.30614685</td></tr>
+<tr><th>รวม</th><th class="num">53</th><th class="num">90</th><th class="num">1,422,012</th><th class="num">551</th><th class="num">3.08687175</th></tr>
+</tbody></table>
+<p class="note">ยอดอ้างอิงมาจากผล SSMS ที่ผู้ใช้ส่งมา โดยคืนค่า 0.559100 USD ของวันที่ 19 ตาม <code>JobLog</code> ยอด Token และจำนวนอ่านหน้าครอบคลุมเฉพาะ request ที่มีข้อมูลใน log</p>
+</section>
+
+<section id="qa"><h2>6. เกณฑ์ตรวจรับก่อนใช้งานจริง</h2>
+<ol>
+<li>ใน GLC เลือก 19–27 พ.ย. ผลรายวันต้องมี 9 แถวและวันที่ 19 แสดง <code>UsdFromJobLog = 0.559100</code> กับ <code>TotalKnownUsd = 0.559100</code> ถ้าข้อมูลย้อนหลังยังเหมือนเดิม</li>
+<li>ทดสอบงานที่มีทั้ง request และ JobLog ให้ยอดรวมใช้แหล่งเดียว และทดสอบงานเริ่มก่อนเที่ยงคืนที่ยังมี request หลังเที่ยงคืนเพื่อตรวจวันที่และการนับซ้ำ</li>
+<li>เลือกเอกสารหนึ่งใบ ไล่จาก <code>DocId → JobId → RequestId → PageNumbers</code> เทียบหน้าในไฟล์ต้นทางและผลรายหน้า ทดสอบการอ่านครั้งแรกและ Re-read ทั้งงานหนึ่งหน้าและหลายหน้า</li>
+<li>กด Recal แล้วตรวจว่า Gemini request ไม่เพิ่ม จากนั้นทดสอบ Re-read และตรวจการบันทึก request ใหม่ตามการเรียกจริง</li>
+<li>ใช้เรตที่ยืนยันจาก SAP อย่างน้อยหนึ่งวัน ตรวจว่า THB ตรงกับ USD คูณเรต และวันที่ไม่มีเรตยังเห็น USD พร้อมตัวนับ <code>PricedRowsMissingSapRate</code> ทดสอบใน MGT และ GLC แยกกัน</li>
+<li>ถ้าเปิดรายงานใน DEV และ PRD ให้ยืนยันฐาน SQL เวลาเครื่อง สิทธิ์อ่าน View และค่า Environment ของ API ก่อนเปรียบเทียบยอด</li>
+</ol>
+<p class="sub">สถานะส่งมอบ · คู่มือและ SQL สำหรับตรวจสอบ ข้อมูลอ้างอิงมาจากผล SSMS ที่ได้รับและโค้ดใน workspace การทดสอบกับฐาน DEV/PRD จริงและการตรวจเรต SAP อัตโนมัติเป็นขั้นตอนตรวจรับของทีม</p>
+</section>
+</main></body></html>

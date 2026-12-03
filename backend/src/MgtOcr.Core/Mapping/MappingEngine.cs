@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using static MgtOcr.Core.Mapping.MappingHelpers;
 
 namespace MgtOcr.Core.Mapping;
@@ -127,9 +127,17 @@ public static class MappingEngine
         if (desc.StartsWith("OTHER", StringComparison.OrdinalIgnoreCase)
             && desc.Contains(':', StringComparison.Ordinal)) return true;
 
+        // 2b. Filed under a COSTS heading of the form (Local / Insurance / Fee / Overseas).
+        if ((line.Get("extra") as Dictionary<string, object?>)?.GetStr("costType") is { } ct
+            && ct.Trim().Length > 0) return true;
+
         // 3. Wording, but only for a line with no item code of its own — a line that carries the
         //    vendor's item code is something ordered, not a charge.
         if (extCode.Length > 0) return false;
+        // The form's DO row is just "DO" — too short for the word list, and "do" inside a
+        // product name must not count, so it is matched as the whole description.
+        if (System.Text.RegularExpressions.Regex.IsMatch(desc, @"^\s*(D\s*/?\s*O|DO\s+FEE)\s*$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase)) return true;
         var d = desc.ToLowerInvariant();
         return d.Length > 0 && DeliveryCostWords.Any(w => d.Contains(w, StringComparison.OrdinalIgnoreCase));
     }
@@ -429,10 +437,22 @@ public static class MappingEngine
         return new() { ["status"] = "fail", ["sapUom"] = baseUom, ["factor"] = 0, ["sapQty"] = 0, ["method"] = "", ["detail"] = "No unit-conversion rule yet" };
     }
 
+    /// <summary>The Document Type that keys an inventory invoice against the purchase order rather
+    /// than against the delivery. Spelled out here rather than taken from VisionPrompt, which sits
+    /// in the OCR project and is not referenced from Core.</summary>
+    private const string InventoryPoCategory = "INVENTORY_PO";
+
     public static Dictionary<string, object?> RunMapping(string module, Dictionary<string, object?> header,
         List<Dictionary<string, object?>> lines, MasterData masters, Dictionary<string, object?>? manual,
-        string? companyCode = null, bool shipToOptional = false)
+        string? companyCode = null, bool shipToOptional = false, string apDocCategory = "")
     {
+        // Keyed against the purchase order, the goods are not looked up in a material master at
+        // all: posting references the PO and SAP takes the items from it (MIRO fills Purchasing
+        // Document References from the PO number). A line with no VendorMaterial rule is therefore
+        // not a defect, and failing all eleven of them blocked a document that had nothing wrong
+        // with it.
+        var poKeyed = module != "SO"
+            && string.Equals((apDocCategory ?? "").Trim(), InventoryPoCategory, StringComparison.OrdinalIgnoreCase);
         if (module == "SO") masters = MasterSchema.ForSalesOrg(
             masters, string.IsNullOrEmpty(companyCode) ? header.GetStr("salesOrg") : companyCode);
         manual ??= new();
@@ -653,6 +673,12 @@ public static class MappingEngine
                 // Kept short: the method is stored in ocr.SalesOrderLine.MapMethod (nvarchar(100)).
                 var how = SoCharges.Choice(ln) == "freight" ? "marked by user" : "detected";
                 resLines.Add(R("charge", "", "", $"Freight charge ({how}) - sent as Freight, not an item"));
+                continue;
+            }
+
+            if (poKeyed)
+            {
+                resLines.Add(R("skip", "", "", "keyed against the purchase order — SAP takes the item from the PO"));
                 continue;
             }
 

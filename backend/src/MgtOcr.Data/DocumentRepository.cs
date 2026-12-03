@@ -38,14 +38,23 @@ public partial class DocumentRepository(Db db)
         return DateTime.TryParseExact(s, "yyyy-MM-dd", null, System.Globalization.DateTimeStyles.None, out var d) ? d : null;
     }
 
-    // Posting Date is the date the document entered the system (upload / OCR), not the date printed
-    // on the document: SAP posts into the period the document is recorded in, and the OCR header
-    // otherwise falls back to invoiceDate. Stamped once at creation and preserved on re-read; the
-    // user can still overwrite it in the header form. SO has no posting date (see Denorm).
-    public static void StampPostingDate(string module, Dictionary<string, object?> header, DateTime when)
+    public static bool UsesShippingInvoiceDate(string module, string? company, string category,
+        Dictionary<string, object?> header) =>
+        module == "AP" && company?.Trim() == "1000"
+        && string.Equals(category.Trim(), "INVENTORY", StringComparison.OrdinalIgnoreCase)
+        && header.GetStr("refDocType").Trim() != "1";
+
+    public static string ShippingPostingDate(Dictionary<string, object?> header) =>
+        header.GetStr("shippingPostingDateOverride").Trim() is { Length: > 0 } selected
+            ? selected : header.GetStr("invoiceDate").Trim();
+
+    // MGT Shipping defaults to the invoice date. Other documents keep their upload date on re-read.
+    public static void StampPostingDate(string module, Dictionary<string, object?> header, DateTime when,
+        string? company, string category)
     {
         if (module == "SO") return;
-        header["postingDate"] = when.ToString("yyyy-MM-dd");
+        header["postingDate"] = UsesShippingInvoiceDate(module, company, category, header)
+            ? ShippingPostingDate(header) : when.ToString("yyyy-MM-dd");
     }
 
     // Tax tab (MIRO / FB60): Tax Reporting Date, Tax Fulfill Date and Tax Date default to the
@@ -175,6 +184,12 @@ public partial class DocumentRepository(Db db)
         "JobTaskTimeMs=CASE WHEN JobStartedAt IS NOT NULL AND DATEDIFF_BIG(millisecond, JobStartedAt, SYSDATETIME()) BETWEEN 0 AND 2147483647 " +
         "THEN CAST(DATEDIFF_BIG(millisecond, JobStartedAt, SYSDATETIME()) AS int) END";
 
+    /// <summary>ocr.Document.OcrConfidenceNote is nvarchar(500). The notes are joined from several
+    /// steps (page memory, WHT rules, customs fees …) and ran past it: SQL refused the whole upload
+    /// with "String or binary data would be truncated" (2026-11-18). Cut to fit; the start says the most.</summary>
+    public static string? NoteFits(string? note) =>
+        string.IsNullOrEmpty(note) || note.Length <= 500 ? note : note[..499] + "…";
+
     public async Task<int> CreateDocumentAsync(string module, Dictionary<string, object?> ext, string fileName,
         string stored, int size, string user, string apDocCategory, int? durationMs = null,
         string? salesOrg = null, DateTime? jobStartedAt = null, IEnumerable<string>? noMemoryFields = null)
@@ -187,7 +202,7 @@ public partial class DocumentRepository(Db db)
             var existing = ext.GetStr("confidenceNote");
             ext["confidenceNote"] = existing.Length > 0 ? $"{existing} / {note}" : note;
         }
-        StampPostingDate(module, header, DateTime.Today);
+        StampPostingDate(module, header, DateTime.Today, salesOrg, apDocCategory);
         DefaultTaxDates(module, header);
         var d = Denorm(module, header);
         var docT = DocumentTables.For(module).Doc;
@@ -206,20 +221,21 @@ public partial class DocumentRepository(Db db)
             END
             INSERT {docT}(Module,FileName,StoredPath,FileSize,OcrProvider,OcrConfidence,OcrConfidenceNote,
                   OcrTokensIn,OcrTokensOut,OcrCost,OcrInputCost,OcrOutputCost,OcrCostCurrency,OcrDurationMs,
-                  ApDocCategory,Status,
+                  OcrPageCount,ApDocCategory,Status,
                   DocNo,DocDate,PostingDate,PartnerName,PartnerTaxId,Currency,SubTotal,VatRate,VatAmount,
                   WhtAmount,TotalAmount,HeaderJson,RawText,CreatedBy,SalesOrg,JobNumber,JobStartedAt)
             VALUES(@module,@fileName,@stored,@size,@provider,@confidence,@confidenceNote,
                   @tokensIn,@tokensOut,@cost,@costIn,@costOut,@costCurrency,@durationMs,
-                  @apDocCategory,'NEW', @docNo,@docDate,@postingDate,@partnerName,@partnerTaxId,@currency,
+                  @pages,@apDocCategory,'NEW', @docNo,@docDate,@postingDate,@partnerName,@partnerTaxId,@currency,
                   @subTotal,@vatRate,@vatAmount,@whtAmount,@totalAmount,@headerJson,@rawText,@user,@salesOrg,
                   @jobNumber,@jobStartedAt);
             SELECT SCOPE_IDENTITY();
             """, new
         {
             module, fileName, stored, size,
-            provider = ext.Get("provider"), confidence = ext.Get("confidence"), confidenceNote = ext.Get("confidenceNote"),
+            provider = ext.Get("provider"), confidence = ext.Get("confidence"), confidenceNote = NoteFits(ext.GetStr("confidenceNote")),
             tokensIn = ext.Get("tokensIn"), tokensOut = ext.Get("tokensOut"), cost = ext.Get("cost"),
+            pages = ext.Get("pages"),
             costIn = ext.Get("costIn"), costOut = ext.Get("costOut"), costCurrency = ext.Get("costCurrency"),
             durationMs,
             apDocCategory = apDocCategory.Length > 0 ? apDocCategory : null,
@@ -240,13 +256,85 @@ public partial class DocumentRepository(Db db)
         return docId;
     }
 
+    /// <summary>
+    /// Tax-invoice issuers by Tax ID (ocr.SupplierTaxMap, sql/35). For every tax row the read gave a
+    /// 13-digit issuerTaxId: a Tax ID seen for the first time is stored with the name the read
+    /// gave, waiting for AP to check it (IsVerified 0); a known one replaces the read name with the
+    /// table's, so the same issuer is always written the same way. extra.issuerMap says which
+    /// ("NEW" / "PENDING" / "VERIFIED"); extra.issuerNameOcr keeps what the read actually said.
+    /// A database without the table yet simply skips this — saving never fails over it.
+    /// </summary>
+    private static async Task ApplySupplierTaxMapAsync(
+        System.Data.Common.DbConnection conn, System.Data.Common.DbTransaction tx, int docId,
+        List<Dictionary<string, object?>> lines)
+    {
+        try
+        {
+            var exists = await conn.ExecuteScalarAsync<int>(
+                "SELECT CASE WHEN OBJECT_ID('ocr.SupplierTaxMap') IS NULL THEN 0 ELSE 1 END", transaction: tx);
+            if (exists == 0) return;
+            foreach (var l in lines)
+            {
+                if (l.Get("extra") is not Dictionary<string, object?> extra) continue;
+                var taxId = Regex.Replace(extra.GetStr("issuerTaxId"), @"\D", "");
+                var name = extra.GetStr("issuerName").Trim();
+                // The read missed the Tax ID but the issuer is one we already know by name: take
+                // its Tax ID from the table (the person still sees it, flagged as from the table).
+                if (taxId.Length != 13 && name.Length > 0)
+                {
+                    var known = await conn.QueryFirstOrDefaultAsync<string?>(
+                        "SELECT TOP (1) TaxId FROM ocr.SupplierTaxMap WHERE UPPER(LTRIM(RTRIM(SupplierName)))=UPPER(@name) ORDER BY IsVerified DESC",
+                        new { name }, tx);
+                    if (!string.IsNullOrWhiteSpace(known))
+                    {
+                        taxId = known.Trim();
+                        extra["issuerTaxId"] = taxId;
+                        extra["issuerTaxIdFrom"] = "SupplierTaxMap";
+                    }
+                }
+                if (taxId.Length != 13) continue;
+                var row = await conn.QueryFirstOrDefaultAsync(
+                    "SELECT SupplierName, IsVerified FROM ocr.SupplierTaxMap WHERE TaxId=@taxId", new { taxId }, tx);
+                if (row == null)
+                {
+                    if (name.Length == 0) continue;
+                    await conn.ExecuteAsync(
+                        "INSERT ocr.SupplierTaxMap(TaxId,SupplierName,IsVerified,FirstDocId) VALUES(@taxId,@name,0,@docId)",
+                        new { taxId, name = name.Length > 50 ? name[..50].TrimEnd() : name, docId }, tx);
+                    extra["issuerMap"] = "NEW";
+                    continue;
+                }
+                var mapped = ((string?)row.SupplierName ?? "").Trim();
+                var verified = (bool)row.IsVerified;
+                if (mapped.Length > 0 && !string.Equals(mapped, name, StringComparison.Ordinal))
+                {
+                    if (!extra.ContainsKey("issuerNameOcr") && name.Length > 0) extra["issuerNameOcr"] = name;
+                    extra["issuerName"] = mapped;
+                }
+                extra["issuerMap"] = verified ? "VERIFIED" : "PENDING";
+            }
+        }
+        catch (Exception)
+        {
+            // Best effort: the lines are saved either way.
+        }
+    }
+
     // Always full delete+reinsert (matches Python) — ItemNo is always recomputed as (i+1)*10.
     public async Task SaveLinesAsync(string module, int docId, List<Dictionary<string, object?>> lines)
     {
-        var lineT = DocumentTables.For(module).Line;
         await using var conn = await db.OpenAsync();
         await using var tx = await conn.BeginTransactionAsync();
+        await SaveLinesAsync(conn, tx, module, docId, lines);
+        await tx.CommitAsync();
+    }
+
+    private static async Task SaveLinesAsync(System.Data.Common.DbConnection conn, System.Data.Common.DbTransaction tx,
+        string module, int docId, List<Dictionary<string, object?>> lines)
+    {
+        var lineT = DocumentTables.For(module).Line;
         await conn.ExecuteAsync($"DELETE FROM {lineT} WHERE DocId=@docId", new { docId }, tx);
+        if (module is "AP" or "II") await ApplySupplierTaxMapAsync(conn, tx, docId, lines);
         for (var i = 0; i < lines.Count; i++)
         {
             var l = lines[i];
@@ -267,7 +355,6 @@ public partial class DocumentRepository(Db db)
                 extraJson = extra is { Count: > 0 } ? JsonSerializer.Serialize(extra, PyJson.Options) : null,
             }, tx);
         }
-        await tx.CommitAsync();
     }
 
     // Records an external-system post (Zoho CRM Sales Order) exactly the way
@@ -352,11 +439,35 @@ public partial class DocumentRepository(Db db)
         };
     }
 
+    public async Task<bool> SaveDraftAsync(int docId, string module, Dictionary<string, object?> header,
+        List<Dictionary<string, object?>>? lines)
+    {
+        var docT = DocumentTables.For(module).Doc;
+        await using var conn = await db.OpenAsync();
+        await using var tx = await conn.BeginTransactionAsync();
+        var affected = await conn.ExecuteAsync($"""
+            UPDATE {docT} SET Status='NEW', MapStatus=NULL, MapMessage=NULL
+            WHERE DocId=@docId AND Status NOT IN ('POSTED', 'PARTIAL', 'POSTING', 'SPLIT')
+            """, new { docId }, tx);
+        if (affected == 0) return false;
+        await UpdateHeaderAsync(conn, tx, docId, module, header);
+        if (lines != null) await SaveLinesAsync(conn, tx, module, docId, lines);
+        await tx.CommitAsync();
+        return true;
+    }
+
     public async Task UpdateHeaderAsync(int docId, string module, Dictionary<string, object?> header)
+    {
+        await using var conn = await db.OpenAsync();
+        await UpdateHeaderAsync(conn, null, docId, module, header);
+    }
+
+    private static async Task UpdateHeaderAsync(System.Data.Common.DbConnection conn, System.Data.Common.DbTransaction? tx,
+        int docId, string module, Dictionary<string, object?> header)
     {
         var docT = DocumentTables.For(module).Doc;
         var d = Denorm(module, header);
-        await db.ExecuteAsync($"""
+        await conn.ExecuteAsync($"""
             UPDATE {docT} SET HeaderJson=@headerJson, DocNo=@docNo, DocDate=@docDate, PostingDate=@postingDate,
                 PartnerName=@partnerName, PartnerTaxId=@partnerTaxId, Currency=@currency, SubTotal=@subTotal,
                 VatRate=@vatRate, VatAmount=@vatAmount, WhtAmount=@whtAmount, TotalAmount=@totalAmount,
@@ -368,7 +479,7 @@ public partial class DocumentRepository(Db db)
             partnerName = d.Get("PartnerName"), partnerTaxId = d.Get("PartnerTaxId"), currency = d.Get("Currency"),
             subTotal = d.Get("SubTotal"), vatRate = d.Get("VatRate"), vatAmount = d.Get("VatAmount"),
             whtAmount = d.Get("WhtAmount"), totalAmount = d.Get("TotalAmount"), docId,
-        });
+        }, tx);
     }
 
     private const string DocListCols =

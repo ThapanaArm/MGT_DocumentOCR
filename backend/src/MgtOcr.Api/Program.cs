@@ -87,6 +87,17 @@ var appConfig = new AppConfig
     AnthropicModel = Get("Ocr:AnthropicModel", "claude-sonnet-5"),
     GeminiApiKey = Get("Ocr:GeminiApiKey"),
     GeminiModel = Get("Ocr:GeminiModel", "gemini-2.5-flash"),
+    OcrRecordPositions = GetBool("Ocr:Positions:Enabled", true),
+    OcrChunkParallelism = GetInt("Ocr:ChunkParallelism", 3),
+    OcrPageMemoryMode = Get("Ocr:PageMemory:Mode", "on").ToLowerInvariant(),
+    OcrPageMemoryMinPages = GetInt("Ocr:PageMemory:MinPages", 2),
+    OcrPageMemoryModel = Get("Ocr:PageMemory:Model"),
+    OcrPageMemoryBackfill = GetBool("Ocr:PageMemory:Backfill", false),
+    OcrPageMemoryBackfillClassify = GetInt("Ocr:PageMemory:BackfillClassify", 0),
+    DuplicateCopyUnchecked = GetBool("Ocr:Duplicate:CopyUnchecked", false),
+    OcrPositionHints = GetBool("Ocr:PositionHints:Enabled", true),
+    OcrThinkingBudget = int.TryParse(Get("Ocr:ThinkingBudget"), out var thinkBudget) ? thinkBudget : null,
+    OcrThinkingLevel = Get("Ocr:ThinkingLevel"),
     OpenAiApiKey = Get("Ocr:OpenAiApiKey"),
     OpenAiModel = Get("Ocr:OpenAiModel", "gpt-4o"),
     ReadHintsEnabled = !string.Equals(Get("Ocr:ReadHints:Enabled", "true"), "false", StringComparison.OrdinalIgnoreCase),
@@ -99,6 +110,8 @@ var appConfig = new AppConfig
     // "BaseUrl_Dev"/"BaseUrl_Prod" per sapBpEnv above, falling back to the old flat "BaseUrl"
     // key so an appsettings.json that hasn't been split into Dev/Prod yet still works.
     SapBusinessPartnerBaseUrl = Get($"Sap:BusinessPartner:BaseUrl_{Cap(sapBpEnv)}", Get("Sap:BusinessPartner:BaseUrl")),
+    SapSupplierInvoiceBusinessPartnerBaseUrl = Get($"Sap:BusinessPartner:BaseUrl_{Cap(sapSupplierInvoiceEnv)}",
+        string.Equals(sapSupplierInvoiceEnv, sapBpEnv, StringComparison.OrdinalIgnoreCase) ? Get("Sap:BusinessPartner:BaseUrl") : ""),
     SapBusinessPartnerAuthHeader = Get("Sap:BusinessPartner:AuthHeader"),
     SapSalesOrderBaseUrl = Get($"Sap:SalesOrder:BaseUrl_{Cap(sapBpEnv)}", Get("Sap:SalesOrder:BaseUrl")),
     // Same keys, resolved against the write environment — used only by SapClient.PostAsync.
@@ -120,7 +133,28 @@ var appConfig = new AppConfig
     SapBillingAuthHeader = Get("Sap:Billing:AuthHeader"),
     SapSupplierInvoiceBaseUrl = Get($"Sap:SupplierInvoice:BaseUrl_{Cap(sapSupplierInvoiceEnv)}"),
     SapSupplierInvoiceAuthHeader = Get("Sap:SupplierInvoice:AuthHeader", Get("Sap:BusinessPartner:AuthHeader")),
+    SapSupplierInvoiceVendorMap = cfg.GetSection($"Sap:SupplierInvoice:VendorMap_{Cap(sapSupplierInvoiceEnv)}")
+        .GetChildren()
+        .Where(c => !string.IsNullOrWhiteSpace(c.Value))
+        .ToDictionary(c => c.Key.Trim(), c => c.Value!.Trim(), StringComparer.OrdinalIgnoreCase),
+    SapSupplierInvoiceTaxBaseClearingAccount = Get("Sap:SupplierInvoice:TaxBaseClearingAccount"),
+    SapSupplierInvoiceTestReferenceSuffix = string.Equals(Get("Sap:SupplierInvoice:TestReferenceSuffix"), "true", StringComparison.OrdinalIgnoreCase),
+    SapSupplierInvoiceMatDocMap = cfg.GetSection($"Sap:SupplierInvoice:MatDocMap_{Cap(sapSupplierInvoiceEnv)}")
+        .GetChildren()
+        .Where(c => !string.IsNullOrWhiteSpace(c.Value))
+        .ToDictionary(c => c.Key.Trim(), c => c.Value!.Trim(), StringComparer.OrdinalIgnoreCase),
     SapPurchaseOrderBaseUrl = Get($"Sap:PurchaseOrder:BaseUrl_{Cap(sapPurchaseOrderEnv)}"),
+    SapMaterialDocumentBaseUrl = Get($"Sap:MaterialDocument:BaseUrl_{Cap(sapPurchaseOrderEnv)}"),
+    SapMaterialDocumentAuthHeader = Get("Sap:MaterialDocument:AuthHeader", Get("Sap:PurchaseOrder:AuthHeader")),
+    SapJournalEntryAuthHeader = Get("Sap:JournalEntry:AuthHeader",
+        Get("Sap:SupplierInvoice:AuthHeader", Get("Sap:BusinessPartner:AuthHeader"))),
+    SapJournalEntryTaxConditionType = cfg.GetSection("Sap:JournalEntry:TaxConditionType").GetChildren()
+        .Where(c => !string.IsNullOrWhiteSpace(c.Value))
+        .ToDictionary(c => c.Key, c => c.Value!.Trim(), StringComparer.OrdinalIgnoreCase),
+    SapJournalEntryTaxItemClassification = cfg.GetSection("Sap:JournalEntry:TaxItemClassification").GetChildren()
+        .Where(c => !string.IsNullOrWhiteSpace(c.Value))
+        .ToDictionary(c => c.Key, c => c.Value!.Trim(), StringComparer.OrdinalIgnoreCase),
+    SapSupplierInvoiceEnvironment = sapSupplierInvoiceEnv,
     SapPurchaseOrderAuthHeader = Get("Sap:PurchaseOrder:AuthHeader", Get("Sap:BusinessPartner:AuthHeader")),
     // MGT/GLC: SalesOrganization/CompanyCode/DefaultPlant per company (see CompanyProfile).
     // Defaults match what was already hardcoded per-module before this existed, so an
@@ -196,8 +230,21 @@ builder.Services.AddSingleton<MgtOcr.Api.Auth.SingleSessionService>();
 // thread (many files at once would otherwise time out the upload request and hit the OCR rate limit).
 builder.Services.AddSingleton<OcrJobRepository>();
 builder.Services.AddSingleton<MgtOcr.Api.Services.ReadHintService>();
+builder.Services.AddSingleton<JobLogRepository>();
+builder.Services.AddHttpClient(nameof(MgtOcr.Api.Services.SapUsdThbWorker));
+builder.Services.AddHostedService<MgtOcr.Api.Services.SapUsdThbWorker>();
+// Page memory for AP bundles (sql/43_page_memory.sql): which page of a bundle is what.
+builder.Services.AddSingleton<MgtOcr.Api.Services.PageMemoryStore>();
+builder.Services.AddSingleton<MgtOcr.Api.Services.WhtVendorRules>();
+// Same file uploaded again (sql/44_file_hash.sql): copy the checked earlier document, warn on a re-post.
+builder.Services.AddSingleton<MgtOcr.Api.Services.FileDuplicateStore>();
+// Off unless Ocr:PageMemory:Backfill=true: fills ocr.DocPageMap for documents read before it existed.
+builder.Services.AddHostedService<MgtOcr.Api.Services.PageMemoryBackfillWorker>();
 builder.Services.AddSingleton<MgtOcr.Api.Services.DocumentIngestService>();
 builder.Services.AddHostedService<MgtOcr.Api.Services.OcrQueueWorker>();
+// Step 3 send queue (sql/32_sap_post_queue.sql): one document to SAP at a time, first come first served.
+builder.Services.AddSingleton<SapPostQueueRepository>();
+builder.Services.AddHostedService<MgtOcr.Api.Services.SapPostQueueWorker>();
 // Upload lifecycle: archive posted documents' files to SharePoint, then remove the local copy.
 // Both workers exit immediately unless Archive:Enabled / Archive:CleanupEnabled are true.
 builder.Services.AddHttpClient(nameof(MgtOcr.Api.Services.GraphArchiveClient));
@@ -215,6 +262,9 @@ builder.Services.AddHttpClient<MgtOcr.Sap.SapBusinessPartnerClient>();
 builder.Services.AddHttpClient<MgtOcr.Sap.SapProductClient>();
 builder.Services.AddHttpClient<MgtOcr.Sap.SapBillingClient>();
 builder.Services.AddHttpClient<MgtOcr.Sap.SapSalesOrderClient>();
+// Read-only purchase-order lookup, so a supplier invoice posted against a PO can name the PO's
+// real item numbers instead of a guess.
+builder.Services.AddHttpClient<MgtOcr.Sap.SapPurchaseOrderClient>();
 // Singleton (not AddHttpClient<T>, unlike the SAP clients above) so its in-memory OAuth
 // access-token cache is shared across requests instead of being torn down each call.
 builder.Services.AddSingleton<MgtOcr.Zoho.ZohoClient>();

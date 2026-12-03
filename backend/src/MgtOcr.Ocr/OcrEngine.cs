@@ -73,16 +73,27 @@ public class OcrEngine(AppConfig config)
     /// <param name="providerOverride">Kept for the callers' signature only — every read uses Gemini.</param>
     /// <param name="salesOrg">Which company's accounting rules to read by — "1000" MGT, "2000" GLC.
     /// Empty reads as GLC (see CompanyRules), so nothing changes for a document with no company.</param>
+    /// <param name="pageHint">Page memory reference pictures (AP/II, Gemini only); null = none.</param>
     /// <param name="readHints">Sales Order reading rules (ReadHints) for the Gemini read; null = none.</param>
-    public async Task<ParsedDocument> ExtractAsync(string path, string module, string? providerOverride = null, string? password = null, string? salesOrg = null,
+    public async Task<ParsedDocument> ExtractAsync(string path, string module, string? providerOverride = null, string? password = null, string? salesOrg = null, string? apDocCategory = null, PageMemoryHint? pageHint = null,
         ReadHintRequest? readHints = null)
     {
         PdfPassword.Current = password;
-        var doc = await ReadWithGeminiAsync(path, module, salesOrg ?? "", readHints);
-        if (doc.Provider == "failed" && string.IsNullOrEmpty(doc.Note)) doc.Note = "Failed to read the document";
-        // confidenceNote is distinct from Note ("_note" — a failure explanation): it explains why a
-        // normal-but-imperfect read isn't 100% confident.
-        doc.ConfidenceNote = doc.Provider == "failed" ? (doc.Note ?? "") : ConfidenceNote(module, doc.Header, doc.Lines, doc.Provider);
+        var doc = await ReadWithGeminiAsync(path, module, salesOrg ?? "", apDocCategory ?? "", pageHint, readHints);
+        doc.Note = doc.Provider switch
+        {
+            "demo" => string.IsNullOrEmpty(doc.Note) ? "Using sample data (demo) — did not read a real file" : doc.Note,
+            "failed" => string.IsNullOrEmpty(doc.Note) ? "Failed to read the document" : doc.Note,
+            _ => doc.Note,
+        };
+        // confidenceNote is distinct from Note ("_note" — a fallback/failure explanation): it
+        // explains why a normal-but-imperfect read isn't 100% confident.
+        doc.ConfidenceNote = doc.Provider is "demo" or "failed" ? (doc.Note ?? "") : ConfidenceNote(module, doc.Header, doc.Lines, doc.Provider);
+        // Multi-PO shipping bundle: whether the forms were read from their text layer (ShippingFormText).
+        if (doc.Header.TryGetValue("formTextNote", out var ft) && ft?.ToString() is { Length: > 0 } ftNote)
+            doc.ConfidenceNote = doc.ConfidenceNote.Length > 0 ? $"{doc.ConfidenceNote} / {ftNote}" : ftNote;
+        if (doc.PageMemoryNote.Length > 0)
+            doc.ConfidenceNote = doc.ConfidenceNote.Length > 0 ? $"{doc.ConfidenceNote} / {doc.PageMemoryNote}" : doc.PageMemoryNote;
 
         if (doc.Provider == Gemini && doc.TokensIn is { } tin && doc.TokensOut is { } tout)
         {
@@ -93,9 +104,10 @@ public class OcrEngine(AppConfig config)
         return doc;
     }
 
-    private async Task<ParsedDocument> ReadWithGeminiAsync(string path, string module, string salesOrg, ReadHintRequest? readHints)
+    private async Task<ParsedDocument> ReadWithGeminiAsync(string path, string module, string salesOrg, string apDocCategory,
+        PageMemoryHint? pageHint, ReadHintRequest? readHints)
     {
-        var (outDoc, gErr) = await GeminiOcr.VisionExtractAsync(path, module, config, salesOrg, readHints);
+        var (outDoc, gErr) = await GeminiOcr.VisionExtractAsync(path, module, config, salesOrg, apDocCategory, pageHint, readHints);
         return outDoc ?? FailedResult(module, gErr ?? "Could not connect to Google Gemini Vision");
     }
 }

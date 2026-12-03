@@ -273,7 +273,7 @@ export default function DetailTable({
   const showPoExtra = doc.module === 'AP';
   const showSoExtra = doc.module === 'SO';
   const showSalesEmployee = showSoExtra && !isMgt;
-  const extraCols = (showPoExtra ? 1 : 0) + (showSoExtra ? 3 : 0) + (showSalesEmployee ? 1 : 0) + (showVendor ? 1 : 0);
+  const extraCols = (showPoExtra ? 1 : 0) + (showSoExtra ? 3 : 0) + (showSalesEmployee ? 1 : 0) + (showVendor ? 2 : 0);
   // Withholding tax is not part of what is billed — it is deducted at payment — so the footer
   // total leaves those rows out (they stay in the table as a record). The total also follows the
   // vendor lookup, so filtering by a vendor shows exactly what that vendor's MIRO run is worth.
@@ -358,6 +358,8 @@ export default function DetailTable({
                 )}
                 <th style={{ width: 150 }}>Item Code (Partner)</th>
                 {showVendor && <th style={{ width: 110 }}>Vendor</th>}
+                {/* MGT: the supplier invoice that bills the row — one SAP document per invoice. */}
+                {showVendor && <th style={{ width: 150 }}>Supplier Inv. No.</th>}
                 <th style={{ minWidth: 260 }}>Item Description (per Document)</th>
                 <th style={{ minWidth: 110 }}>Quantity</th>
                 <th style={{ width: 74 }}>Unit</th>
@@ -427,6 +429,16 @@ export default function DetailTable({
                           />
                         </td>
                       )}
+                      {showVendor && (
+                        <td>
+                          <input
+                            value={(l.extra?.invoiceNo as string) ?? ''}
+                            readOnly={posted}
+                            onChange={(e) => onEditLineExtra(i, 'invoiceNo', e.target.value)}
+                            style={{ width: 136 }}
+                          />
+                        </td>
+                      )}
                       <td>
                         <input
                           value={l.desc ?? ''}
@@ -490,7 +502,16 @@ export default function DetailTable({
                           (r.status === 'charge' ? (
                             <span className="badge b-idle"><i className="fa-solid fa-truck" /> Freight</span>
                           ) : r.status === 'skip' ? (
-                            <span className="badge b-idle">Delivery cost</span>
+                            // Three different reasons share the "skip" status, and calling them all
+                            // "Delivery cost" was wrong on two of them — a PO's goods line is not a
+                            // freight charge.
+                            <span className="badge b-idle">
+                              {/purchase order/i.test(r.method || '')
+                                ? 'From PO'
+                                : /tax row/i.test(r.method || '')
+                                  ? 'Tax row'
+                                  : 'Delivery cost'}
+                            </span>
                           ) : r.status === 'fail' ? (
                             <span className="badge b-fail"><i className="fa-solid fa-xmark" /> Not found</span>
                           ) : r.status === 'manual' ? (
@@ -596,7 +617,7 @@ export default function DetailTable({
             </tbody>
             <tfoot>
               <tr className="totrow">
-                <td colSpan={5 + (showVendor ? 1 : 0) + (showSoExtra ? 1 : 0)} style={{ textAlign: 'right' }}>
+                <td colSpan={5 + (showVendor ? 2 : 0) + (showSoExtra ? 1 : 0)} style={{ textAlign: 'right' }}>
                   Total{' '}
                   <span className="hint" style={{ fontWeight: 400 }}>
                     {vendorFilter
@@ -605,7 +626,7 @@ export default function DetailTable({
                   </span>
                 </td>
                 <td style={{ textAlign: 'right' }}>{fmtAmt(sum)}</td>
-                <td colSpan={4 + extraCols - (showVendor ? 1 : 0) - (showSoExtra ? 1 : 0)} />
+                <td colSpan={4 + extraCols - (showVendor ? 2 : 0) - (showSoExtra ? 1 : 0)} />
               </tr>
             </tfoot>
           </table>

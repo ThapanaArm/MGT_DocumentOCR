@@ -23,6 +23,46 @@ public class AppConfig
     // Anthropic / OpenAI keys are for the AI chat and "Compare with AI" helpers only, not for reading.
     public string GeminiApiKey { get; init; } = "";
     public string GeminiModel { get; init; } = "gemini-2.5-flash";
+    // Ocr:Positions:Enabled (default true): the main Gemini read also reports WHERE it found each
+    // header value and each line (boxes 0-1000 per page), shown as frames on "View document" so a
+    // form whose layout changed shows what was read from where (AP, 2026-11-18).
+    public bool OcrRecordPositions { get; init; } = true;
+    // Long AP bundles are read as a lead request plus groups of supporting pages; this many groups
+    // are sent at the same time (Ocr:ChunkParallelism). 1 = one after another, as before.
+    public int OcrChunkParallelism { get; init; } = 3;
+    // Page memory for AP/II bundles (sql/43_page_memory.sql, Ocr:PageMemory:*). Default "on" since
+    // 2026-11-18 (AP: "OCR Document Scope" — goods read the PO + invoice only, shipping skips pages
+    // with no money, every image goes out with its focus area):
+    //   "off"    — nothing runs, nothing is recorded.
+    //   "shadow" — each page is classified (one small Gemini call on the page headers) and recorded
+    //              in ocr.DocPageMap, but the read itself is exactly as before. For measuring.
+    //   "on"     — the classification is used: the FORM SHIPPING EXPENSE / PURCHASE ORDER page is
+    //              found even on a scan without a text layer, and pages that carry no money or tax
+    //              (packing list, B/L, certificates, blank) are left out of the read. If that read
+    //              comes back empty the document is read again the old way.
+    public string OcrPageMemoryMode { get; init; } = "on";
+    // Bundles shorter than this are not classified (nothing to gain on a 3-page file).
+    public int OcrPageMemoryMinPages { get; init; } = 2;
+    // Model for the page classification call; blank = GeminiModel.
+    public string OcrPageMemoryModel { get; init; } = "";
+    // Backfill (PageMemoryBackfillWorker): go back over AP/II documents read before page memory
+    // existed. Text-layer anchors are free and certain; OcrPageMemoryBackfillClassify > 0 also runs
+    // the classifier on up to that many old documents (billed Gemini calls; for measuring only).
+    public bool OcrPageMemoryBackfill { get; init; }
+    public int OcrPageMemoryBackfillClassify { get; init; }
+    // TEST ONLY (Ocr:Duplicate:CopyUnchecked): a re-uploaded file is copied even from an earlier
+    // document nobody has checked yet (NEW / INCOMPLETE) — for measuring the time saved where
+    // documents cannot be mapped. Keep false in production.
+    public bool DuplicateCopyUnchecked { get; init; }
+    // Position hints (Ocr:PositionHints:Enabled): the main Gemini request reports where it found each
+    // header value and the line table ("_positions", saved in ocr.FieldPositionMemory), and is told
+    // which box held which field on earlier documents of the same type — one record per vendor tax ID
+    // (newest 3 vendors), so Gemini looks there first. Gemini still reads every value from the image.
+    public bool OcrPositionHints { get; init; } = true;
+    // Thinking cap for every Gemini read (ReadTuning): Ocr:ThinkingBudget (Gemini 2.5, tokens; 0 = no
+    // thinking) or Ocr:ThinkingLevel (Gemini 3, e.g. "low"). Unset = model default, as before.
+    public int? OcrThinkingBudget { get; init; }
+    public string OcrThinkingLevel { get; init; } = "";
     public string OpenAiApiKey { get; init; } = "";
     public string OpenAiModel { get; init; } = "gpt-4o";
     // Sales Order reading rules per customer (sql/39, Ocr:ReadHints:Enabled, default on): where each field
@@ -43,6 +83,7 @@ public class AppConfig
     // Sap:User/Sap:Password. AuthHeader, if set, is used as-is (e.g. "Basic <base64>") and wins
     // over Sap:User/Sap:Password; leave it blank to fall back to those.
     public string SapBusinessPartnerBaseUrl { get; init; } = "";
+    public string SapSupplierInvoiceBusinessPartnerBaseUrl { get; init; } = "";
     public string SapBusinessPartnerAuthHeader { get; init; } = "";
 
     // Sales Order (module "SO") posting can use its own dedicated Dev/Prod service root
@@ -118,12 +159,56 @@ public class AppConfig
     // tenant is not something a misread setting elsewhere should be able to cause.
     public string SapSupplierInvoiceBaseUrl { get; init; } = "";
     public string SapSupplierInvoiceAuthHeader { get; init; } = "";
+    // Vendor codes translated at the moment a supplier invoice is SENT, read from
+    // Sap:SupplierInvoice:VendorMap_{Dev|Prod}. The test tenant numbers suppliers differently from
+    // production (PROMPT is 4000357 in production, 1000134 in test), and changing the code on the
+    // document itself detaches its Tax tab rows. Empty = send the codes exactly as the document has them.
+    public IReadOnlyDictionary<string, string> SapSupplierInvoiceVendorMap { get; init; } =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    // Same idea for the goods-receipt material document (ReferenceDocument on a PO line), read from
+    // Sap:SupplierInvoice:MatDocMap_{Dev|Prod}: the bundle carries production's number
+    // (A-MatDoc_5000002095_...) while the test tenant's GR for the same PO is another one.
+    public IReadOnlyDictionary<string, string> SapSupplierInvoiceMatDocMap { get; init; } =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    // G/L account that carries the BASE of a tax row no line on the invoice stands for — the import
+    // VAT on a Customs Department receipt (26,228.00 on a declared value of 374,685.71, while the
+    // invoice itself bills a 200.00 fee). Sap:SupplierInvoice:TaxBaseClearingAccount. The base goes
+    // in as a debit with the tax code and straight back out as a credit without it, so the account
+    // nets to zero and SAP books the input VAT on the right base. Empty = such a row is refused
+    // before sending, with the reason, instead of SAP's FF812.
+    public string SapSupplierInvoiceTaxBaseClearingAccount { get; init; } = "";
+    // Sap:SupplierInvoice:TestReferenceSuffix — true puts "-T{docId}" after the Reference so the
+    // same real bundle can be sent to TEST again without SAP's duplicate check (M8/804). Off by
+    // default: the Reference is the invoice number exactly as printed, as Accounting keys it.
+    public bool SapSupplierInvoiceTestReferenceSuffix { get; init; }
 
     // Purchase Order lookup — API_PURCHASEORDER_PROCESS_SRV, read-only. A supplier invoice has to
     // name the PO ITEM it is billing (PurchaseOrderItem 10, 20, …), and that number exists only in
     // SAP; the shipping form does not carry it. Blank BaseUrl = not configured = no lookup.
     public string SapPurchaseOrderBaseUrl { get; init; } = "";
     public string SapPurchaseOrderAuthHeader { get; init; } = "";
+
+    // Goods receipts — API_MATERIAL_DOCUMENT_SRV (communication scenario SAP_COM_0108), read-only,
+    // for the PO / GR / invoice reconciliation. Its own auth header because the communication user
+    // of that arrangement need not be the one the PO service accepts; empty = use the PO one.
+    public string SapMaterialDocumentBaseUrl { get; init; } = "";
+    public string SapMaterialDocumentAuthHeader { get; init; } = "";
+    // Journal Entry - Change (SOAP, journalentrybulkchangerequest_) and the Operational Journal
+    // Entry Item read (API_OPLACCTGDOCITEMCUBE_SRV) used to fill Assignment/Text after a supplier
+    // invoice posts. Both sit in SAP_COM_0002, whose communication user is usually NOT the supplier
+    // invoice one (that one answers 403 "no start authorization for R3TR IWSV
+    // API_OPLACCTGDOCITEMCUBE_SRV"). Sap:JournalEntry:AuthHeader; blank = the supplier invoice's.
+    public string SapJournalEntryAuthHeader { get; init; } = "";
+    // Condition type (KSCHL) and transaction key (KTOSL) per tax code for the direct tax lines of
+    // the deferred-VAT journal entry -- Journal Entry - Post refuses a ProductTaxItem without the
+    // condition type ("KSCHL is empty"). Read off an entry SAP posted for these codes (Display
+    // journal entry -> Taxes). Sap:JournalEntry:TaxConditionType:{V1|D1} / TaxItemClassification:{..}.
+    public IReadOnlyDictionary<string, string> SapJournalEntryTaxConditionType { get; init; } =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlyDictionary<string, string> SapJournalEntryTaxItemClassification { get; init; } =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    // "dev" / "prod" — which tenant the supplier-invoice routes point at, stamped on reconciliation rows.
+    public string SapSupplierInvoiceEnvironment { get; init; } = "dev";
 
     // One row per legal entity (Sales Organization + Company Code + Plant) this system posts
     // Sales Orders for. Per user: Plant is what identifies the company in practice (e.g. 2100 =

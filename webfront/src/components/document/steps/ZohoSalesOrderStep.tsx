@@ -330,6 +330,12 @@ const ZohoSalesOrderStep = forwardRef<SalesOrderStepHandle, Props>(function Zoho
 
   const buildEdits = (): ZohoSalesOrderEdits => {
     const mappedShipTo = shipTos.find((item) => String(item.SapShipToCode ?? '') === String(map.header.shipTo.code ?? ''));
+    // A successful saved mapping remains valid when the browser's master list is stale: use the
+    // matched Ship-to code for both the Send guard and the outgoing payload.
+    const matchedCode = String(map.header.shipTo?.code ?? '').trim();
+    const matchedShipTo = matchedCode && ['ok', 'manual'].includes(map.header.shipTo?.status)
+      ? { code: matchedCode, address: String(doc.header.shipToAddress ?? '') }
+      : undefined;
     // The Ship-to master row picked in Step 2. Since Oct 2026 ShipToCode / ShipToAddress hold the
     // DOCUMENT's own text (often blank); the Zoho values are SapShipToCode and the address
     // sub-fields. Reading the document columns first ("??" keeps an empty string) left code and
@@ -344,7 +350,7 @@ const ZohoSalesOrderStep = forwardRef<SalesOrderStepHandle, Props>(function Zoho
       street4: t(st.Street4) || undefined, street5: t(st.Street5) || undefined, houseNumber: t(st.HouseNumber) || undefined,
       district: t(st.District) || undefined, city: t(st.City) || undefined, differenceCity: t(st.DifferenceCity) || undefined,
       postCode: t(st.PostCode) || undefined, countryReg: t(st.CountryReg) || undefined,
-    } : undefined);
+    } : matchedShipTo);
     return {
       ...Object.fromEntries(Object.entries(header).map(([key, value]) => [key, value || undefined])),
       // Subject goes only when the person typed one (19 Nov 2026): otherwise the server names each

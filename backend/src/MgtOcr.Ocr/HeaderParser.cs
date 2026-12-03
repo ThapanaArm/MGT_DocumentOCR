@@ -11,18 +11,37 @@ public class ParsedDocument
     public string RawText { get; set; } = "";
     public string? Note { get; set; } // mirrors Python's "_note" — non-null means a fallback/failure happened
     public string? SampleName { get; set; }
-    /// <summary>Reading rules (ReadHints): the "_positions" the AI reported on this read, compact JSON; null when not asked / none.</summary>
-    public string? PositionsJson { get; set; }
     public string ConfidenceNote { get; set; } = "";
 
     // Token usage / estimated cost — only set by AI/LLM-based providers (Claude, Gemini, OpenAI);
     // Tesseract/Azure/Typhoon leave these null. Mirrors ext.get("tokensIn"/"cost"/etc.) in Python.
     public int? TokensIn { get; set; }
     public int? TokensOut { get; set; }
+    // How many PAGES this read actually sent to the model. Gemini bills per token, not per
+    // page, so this is not a billing figure -- it is what lets cost and time be divided per
+    // page on the usage report. A chunked read sums the pages of every chunk (see GeminiOcr).
+    public int? Pages { get; set; }
     public decimal? Cost { get; set; }
     public decimal? CostIn { get; set; }
     public decimal? CostOut { get; set; }
     public string? CostCurrency { get; set; }
+    // Gemini's "_positions" object from the main request (image numbers of THAT request).
+    // Sales Order: the compact copy Reading rules (ReadHints) store, no page re-mapping.
+    // AP/II: as returned; GeminiOcr turns it into file pages on header._positions and line SourceBox.
+    public string? PositionsJson { get; set; }
+
+    // Page memory (PageMemory.cs) — set by GeminiOcr on AP/II PDFs when Ocr:PageMemory:Mode is
+    // "shadow" or "on"; saved to ocr.DocPageMap by the API after the document row exists.
+    public List<PageInfo>? PageMap { get; set; }
+    public string PageMemoryMode { get; set; } = "";
+    /// <summary>Mode "on" only: what page memory changed in this read, shown with the confidence note.</summary>
+    public string PageMemoryNote { get; set; } = "";
+
+    // Measuring the read (sql/46_read_hints.sql): Gemini "thinking" tokens (summed over every
+    // request of the read), and the position hints — what this read reported, and whether
+    // it was given an earlier document's positions.
+    public int? ThinkingTokens { get; set; }
+    public bool PositionHintUsed { get; set; }
 }
 
 public static class HeaderParser
@@ -44,6 +63,29 @@ public static class HeaderParser
             ["refDocType"] = "",
             ["vendorName"] = "", ["vendorTaxId"] = "", ["branch"] = "", ["poRef"] = "", ["currency"] = "THB",
             ["paymentTerms"] = "", ["subTotal"] = 0.0, ["vatRate"] = 7.0, ["vatAmount"] = 0.0, ["whtAmount"] = 0.0, ["totalAmount"] = 0.0,
+            // The purchase order behind the invoice, for the PO Reference tab: the goods total the
+            // PO covers (22,798.00 on the KIMEX bundle), its currency, and the goods themselves.
+            // A key missing from here is DROPPED by the parser — it only copies fields it already
+            // knows — which is why the PO amount and the goods list arrived empty on screen.
+            ["poTotalAmount"] = 0.0, ["poCurrency"] = "", ["poLines"] = new List<object?>(),
+            // The form's own header: who sold the GOODS and under which invoice number. Every cost
+            // row of the posted document carries them ("KIMEX,INV.2230000581"), while the shipping
+            // agent who bills us appears only on the tax rows.
+            ["goodsSupplier"] = "", ["goodsInvoiceNo"] = "",
+            // The Bank of Thailand rate sheet that travels with a shipping bundle. The purchase
+            // order is kept in the supplier's currency and the company's books in baht, so the
+            // rate decides what the invoice is worth — PO 2230000031 was fixed at 33.50860, the
+            // selling rate on the sheet for 03.08.2026. Read rather than typed again, and left
+            // empty when no sheet is in the bundle, which means SAP's own rate is used.
+            ["exchangeRate"] = "", ["exchangeRateDate"] = "",
+            // Every invoice / receipt behind a shipping bundle, with its own totals and the COSTS
+            // heading of the form it belongs to (Local / Fee / Insurance / Overseas). The screen
+            // adds them up per heading and checks them against the FORM SHIPPING EXPENSE, which is
+            // what the cost lines are read from. Must be listed here or the parser drops it.
+            ["sourceDocs"] = new List<object?>(),
+            // The main supplier's own charge lines (desc / amount): WhtVendorRules withholds on the
+            // ones Master 7 names for that supplier when the invoice prints no WHT (AP, 2026-11-18).
+            ["agentCharges"] = new List<object?>(),
         };
 
     // _po_number_date(): some forms (e.g. Henkel/European buyers) write PO number + buyer code +

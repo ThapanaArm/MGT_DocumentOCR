@@ -1,8 +1,9 @@
 import { useEffect, useState, type MouseEvent } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAppState } from '../state/AppState';
+import CategoryOptions, { categoryLabel } from '../components/CategoryOptions';
 import { useMeta } from '../state/MetaContext';
-import { deleteDocument, listDocumentsPaged, type DocumentsPage, type InboxRow } from '../api/documents';
+import { deleteDocument, listDocumentsPaged, reconcileAllPurchaseOrders, type DocumentsPage, type InboxRow } from '../api/documents';
 import { dt, fileRetention, fmt, moduleLabel, statusBadge } from '../utils/format';
 import { OCR_PROVIDER_SHORT } from '../constants/fields';
 import type { ModuleCode } from '../api/types';
@@ -115,7 +116,10 @@ export default function InboxPage() {
   const importPath = isSalesOrder ? '/import/SO' : isInvoice ? '/import/AP' : null;
   const emptyNoun = isSalesOrder ? 'sales orders' : isInvoice ? 'invoices' : 'documents';
   const catLabel = (id: string | null) =>
-    (apDocCategories ?? []).find((c) => c.id === id)?.label || id || '';
+    (() => {
+      const c = (apDocCategories ?? []).find((x) => x.id === id);
+      return c ? categoryLabel(c) : id || '';
+    })();
 
   // ---- Delete: one row (trash icon) or many (ticked rows), confirmed in an in-app popup ----
   // Posted documents can't be deleted (already in SAP/Zoho), so they can't be ticked either.
@@ -123,6 +127,7 @@ export default function InboxPage() {
   const [selected, setSelected] = useState<Map<number, InboxRow>>(() => new Map());
   const [confirmRows, setConfirmRows] = useState<InboxRow[] | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [reconcilingAll, setReconcilingAll] = useState(false);
   useEffect(() => { setSelected(new Map()); }, [mod, category, from, to, invTab, searchQ]);
 
   const isPostedRow = (r: InboxRow) => r.Status === 'POSTED' || r.Status === 'PARTIAL';
@@ -166,6 +171,22 @@ export default function InboxPage() {
     else showToast(`Deleted ${ok}, could not delete ${failed.length}: #${failed.join(', #')}${reason ? ` — ${reason}` : ''}`, 'error');
     reload();
   };
+  const captureReconciliationLogs = () =>
+    guard(async () => {
+      setReconcilingAll(true);
+      try {
+        const batch = await reconcileAllPurchaseOrders();
+        const completed = batch.results.filter((r) => !r.error);
+        const failed = batch.results.filter((r) => !!r.error);
+        const goodsRows = completed.reduce((sum, r) => sum + (r.goodsRows ?? 0), 0);
+        const shippingRows = completed.reduce((sum, r) => sum + (r.shippingRows ?? 0), 0);
+        const message = `Saved reconciliation logs for ${completed.length}/${batch.purchaseOrders} PO(s): ${goodsRows} goods row(s), ${shippingRows} shipping row(s)`
+          + (failed.length ? ` · ${failed.length} PO(s) failed; check API results/logs` : '');
+        showToast(message, failed.length ? 'info' : 'success');
+      } finally {
+        setReconcilingAll(false);
+      }
+    });
   const docLabel = (r: InboxRow) =>
     `#${r.DocId}` + (r.DocNo ? ` · ${r.DocNo}` : '') + (r.PartnerName ? ` · ${r.PartnerName}` : '');
 
@@ -195,12 +216,19 @@ export default function InboxPage() {
           {isInvoice && (
             <select value={category} onChange={(e) => setCategory(e.target.value)}>
               <option value="">All Document Types</option>
-              {(apDocCategories ?? []).map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.label}
-                </option>
-              ))}
+              <CategoryOptions items={apDocCategories ?? []} />
             </select>
+          )}
+          {isInvoice && (
+            <button
+              className="btn sm"
+              onClick={captureReconciliationLogs}
+              disabled={reconcilingAll}
+              title="Read SAP and append reconciliation log snapshots for all POs referenced by AP/II invoices"
+            >
+              <i className={`fa-solid ${reconcilingAll ? 'fa-spinner fa-spin' : 'fa-clipboard-check'}`} />{' '}
+              {reconcilingAll ? 'Reading all AP POs…' : 'Capture reconciliation logs'}
+            </button>
           )}
           <button className="btn sm" onClick={reload}>
             <i className="fa-solid fa-arrow-rotate-right" /> Refresh

@@ -333,7 +333,12 @@ function SapCustomerPanel({
     // A manual search term is sent as both name and code, so it matches a SAP customer code too
     // (the backend cascades Tax ID -> code -> name). The document's own Tax ID is only used for the
     // first auto-lookup, not once the person has typed their own term.
-    searchSapBusinessPartner({ name, code: appliedQuery ?? undefined, taxId: appliedQuery ? undefined : tax })
+    searchSapBusinessPartner({
+      name,
+      code: appliedQuery ?? undefined,
+      taxId: appliedQuery ? undefined : tax,
+      party: partyLabel === 'Vendor' ? 'vendor' : undefined,
+    })
       .then((r) => {
         if (cancelled) return;
         // Defensive: an unexpected response shape (e.g. an HTML page from a stale/mismatched
@@ -434,8 +439,11 @@ function SapCustomerPanel({
       </div>
     );
 
+  // Blocked partners last; for vendors, ones not extended to our Company Code after usable ones.
   const sorted = [...results].sort(
-    (a, b) => Number(!!a.businessPartnerIsBlocked) - Number(!!b.businessPartnerIsBlocked),
+    (a, b) =>
+      Number(!!a.businessPartnerIsBlocked) - Number(!!b.businessPartnerIsBlocked) ||
+      Number(a.inCompanyCode === false) - Number(b.inCompanyCode === false),
   );
   const aiCandidates: CompareCandidateItem<SapBusinessPartner>[] = results.map((bp) => ({
     id: bp.businessPartnerId,
@@ -479,6 +487,12 @@ function SapCustomerPanel({
                 <b>{bp.businessPartnerId}</b> — {bp.businessPartnerFullName || bp.businessPartnerName}
                 {bp.businessPartnerIsBlocked && (
                   <span className="badge b-fail" style={{ marginLeft: 4 }}>Blocked</span>
+                )}
+                {bp.inCompanyCode === false && (
+                  <span className="badge b-fail" style={{ marginLeft: 4 }}
+                    title="This supplier exists in SAP but is not extended to your company's company code — posting a supplier invoice to it will fail (F5/104). Extend it in Manage Business Partner Master Data first.">
+                    Not extended to company code
+                  </span>
                 )}
                 {/* Always shown when SAP has one on file — even if the document itself had no Tax ID
                     to search with, this is what SAP says the customer's Tax ID actually is. */}
@@ -3574,6 +3588,10 @@ interface Props {
   onFetchSapUom?: (i: number) => void;
   onUseSapCustomer: (bp: SapBusinessPartner) => void;
   onUseSapVendor: (bp: SapBusinessPartner) => void;
+  /** The matched vendor's abbreviation (ocr.Vendor.ShortName), '' when none yet. */
+  vendorShortName?: string;
+  /** Saves the abbreviation the user typed onto the vendor master. */
+  onSaveVendorShortName?: (vendorCode: string, abbr: string) => void;
   onUseZohoAccount: (acc: ZohoAccount) => void;
   /** AI-driven "press Search Zoho": opens the customer search panel and runs this query. */
   customerSearchSignal?: { query: string; nonce: number };
@@ -3646,6 +3664,8 @@ export default function MappingCards({
   onFetchSapUom,
   onUseSapCustomer,
   onUseSapVendor,
+  vendorShortName = '',
+  onSaveVendorShortName,
   onUseZohoAccount,
   customerSearchSignal,
   isMgt,
@@ -3664,6 +3684,8 @@ export default function MappingCards({
 }: Props) {
   const { ocrProviders } = useMeta();
   const [vendorAiOpen, setVendorAiOpen] = useState(false);
+  // Abbreviation editor on the Vendor card (null = closed).
+  const [abbrDraft, setAbbrDraft] = useState<string | null>(null);
   // External searches are opened explicitly by the person, regardless of mapping status. This
   // keeps Customer, Ship-to and Material consistent: first click Search, then inspect the initial
   // result and optionally type another query inside the opened panel.
@@ -3823,6 +3845,59 @@ export default function MappingCards({
                 <i className="fa-solid fa-magnifying-glass" /> Search SAP{' '}
                 <i className={vendorSapOpen ? 'fa-solid fa-chevron-up' : 'fa-solid fa-chevron-down'} />
               </button>
+            )}
+            {/* Supplier abbreviation (AP, 2026-11-12): the word every item text starts with —
+                "KCC,INV.KCCCI260715-012". Always typed by the user; a supplier without one cannot
+                be sent, so the button is red until it is added. */}
+            {r.code && onSaveVendorShortName && (
+              abbrDraft !== null && !posted ? (
+                <span style={{ marginLeft: 6, display: 'inline-flex', gap: 4, alignItems: 'center' }}>
+                  <input
+                    className="txt"
+                    autoFocus
+                    maxLength={20}
+                    placeholder="เช่น KCC"
+                    value={abbrDraft}
+                    style={{ width: 110, textTransform: 'uppercase' }}
+                    onChange={(e) => setAbbrDraft(e.target.value.toUpperCase())}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && abbrDraft.trim()) {
+                        onSaveVendorShortName(String(r.code), abbrDraft);
+                        setAbbrDraft(null);
+                      }
+                      if (e.key === 'Escape') setAbbrDraft(null);
+                    }}
+                  />
+                  <button
+                    className="btn sm primary"
+                    disabled={!abbrDraft.trim()}
+                    onClick={() => { onSaveVendorShortName(String(r.code), abbrDraft); setAbbrDraft(null); }}
+                  >
+                    <i className="fa-solid fa-check" /> Save
+                  </button>
+                  <button className="btn sm ghost" onClick={() => setAbbrDraft(null)}>Cancel</button>
+                </span>
+              ) : vendorShortName ? (
+                <span
+                  className="badge b-ok"
+                  style={{ marginLeft: 6, cursor: posted ? 'default' : 'pointer' }}
+                  title={`Text: ${vendorShortName},INV.<invoice no.>` + (posted ? '' : ' — click to change')}
+                  onClick={() => { if (!posted) setAbbrDraft(vendorShortName); }}
+                >
+                  Abbr: {vendorShortName} {!posted && <i className="fa-solid fa-pen" style={{ fontSize: 10 }} />}
+                </span>
+              ) : (
+                !posted && (
+                  <button
+                    className="btn sm danger"
+                    style={{ marginLeft: 6 }}
+                    onClick={() => setAbbrDraft('')}
+                    title="ผู้ขายนี้ยังไม่มีอักษรย่อ — ต้องเพิ่มก่อนส่งเข้า SAP"
+                  >
+                    <i className="fa-solid fa-plus" /> Add abbreviation
+                  </button>
+                )
+              )
             )}
           </>
         }

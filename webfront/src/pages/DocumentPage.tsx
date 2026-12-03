@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import { useAppState } from '../state/AppState';
+import CategoryOptions from '../components/CategoryOptions';
 import { useMeta } from '../state/MetaContext';
 import type { Me } from '../api/me';
 import {
@@ -8,10 +9,16 @@ import {
   getChat,
   getDocument,
   getPayload,
+  type SupplierInvoiceReview,
   getRawText,
   learnMaterial,
-  postToSap,
+  postToSapQueued,
+  reconcilePurchaseOrder,
+  reopenDeletedApInvoice,
+  fillJournalEntryTexts,
+  postDeferredVatJv,
   reocrDocument,
+  saveDocumentDraft,
   setDocCategory,
   type ChatMessage,
   type DocModel,
@@ -31,22 +38,31 @@ import {
   GL_INPUT_TAX,
   GL_DEFERRED_INPUT_TAX,
   GL_DUTY,
+  GL_PO_GOODS,
   GL_WITHHOLDING_TAX,
   dutyLabelEn,
 } from '../constants/fields';
-import { SEND_DISABLED } from '../constants/flags';
-import { dt, fileRetention, fmt, fmtCost, intFmt, moduleLabel, statusBadge } from '../utils/format';
+import { SEND_DISABLED_AP } from '../constants/flags';
+import { dt, fileRetention, fmt, fmtAmt, fmtCost, intFmt, moduleLabel, num, statusBadge } from '../utils/format';
+import ShippingCheck, { missingShippingAmount, shippingCheckRows } from '../components/document/ShippingCheck';
+import { fillTaxBaseAndRate, invoiceNumber, invoiceRecalTotals, recalculateInvoice } from '../utils/invoiceRecal';
 import { findDupes } from '../utils/dupes';
 import Steps from '../components/Steps';
 import Modal, { ModalHeader } from '../components/Modal';
-import OcrProviderSelect, { READ_ENGINE_IDS } from '../components/OcrProviderSelect';
+import OcrProviderSelect, { AP_READ_ENGINE_IDS, READ_ENGINE_IDS } from '../components/OcrProviderSelect';
 import FieldGrid from '../components/document/FieldGrid';
 import TabbedGroups from '../components/document/TabbedGroups';
 import DetailTable from '../components/document/DetailTable';
+import PoReferenceTable from '../components/document/PoReferenceTable';
 import GlItemsTable from '../components/document/GlItemsTable';
+import GoodsReceiptPicker from '../components/document/GoodsReceiptPicker';
 import TaxDataTable from '../components/document/TaxDataTable';
+import SupplierInvoicePayment from '../components/document/SupplierInvoicePayment';
+import { expectedPaymentDueDate, paymentDateForDisplay, paymentTermOptions } from '../utils/supplierInvoicePayment';
 import WhtTable from '../components/document/WhtTable';
 import IncomingInvoiceCard from '../components/document/IncomingInvoiceCard';
+import SapDocTabs, { SAP_DELIVERY_COST_LABELS, screenTabs } from '../components/document/SapDocTabs';
+import DocumentBoxes, { hasDocumentFrames } from '../components/document/DocumentBoxes';
 import MappingCards from '../components/document/MappingCards';
 import ChatFixCard from '../components/document/ChatFixCard';
 import SoMappingIssues from '../components/document/SoMappingIssues';
@@ -54,12 +70,13 @@ import LineExtraModal from '../components/document/LineExtraModal';
 import MasterEditModal, {
   type MasterEditState,
 } from '../components/master/MasterEditModal';
-import { fetchBlobUrl,
+import { api as apiClient, fetchBlobUrl,
   ApiError,
 } from '../api/client';
 import { createMaster, updateMaster } from '../api/masters';
 import type { SapBusinessPartner, SapLastPrice, SapMaterial, SapPartnerFunctionLink, SapSalesEmployee, SapSalesEmployeeSuggestion } from '../api/sap';
-import { getSapLastPrice, getSapSalesEmployees, getSapLastSalesEmployee } from '../api/sap';
+import { getSapLastPrice, getSapPurchaseOrder, getSapSalesEmployees, getSapLastSalesEmployee } from '../api/sap';
+import type { SapPurchaseOrderHead, SapPurchaseOrderItem } from '../api/sap';
 import type {
   ZohoAccount,
   ZohoShipToInfo,
@@ -157,10 +174,12 @@ function seedWhtItems(d: DocModel): DocModel {
   const rows = whtLines.length
     ? whtLines.map((l) => {
         const amtFc = Number(l.amount) || 0;
-        const code = guessWhtCode(String(l.desc || ''));
+        // "[OA/09]" = type/code set by a supplier rule in Master 7 (backend WhtVendorRules).
+        const tagged = String(l.desc || '').match(/\[([A-Z0-9]{2})\/(\d{2})\]/);
+        const code = tagged ? tagged[2] : guessWhtCode(String(l.desc || ''));
         const rate = WHT_CODE_RATE[code];
         return {
-          wtType: DEFAULT_WHT_TYPE,
+          wtType: tagged ? tagged[1] : DEFAULT_WHT_TYPE,
           whtCode: code,
           recipientType: DEFAULT_RECIPIENT_TYPE,
           // The description the read writes carries the rate ("Withholding Tax 1% ..."), so the
@@ -319,7 +338,21 @@ function seedGlItems(d: DocModel): DocModel {
     `${dutyLabelEn(label)}|${Number(amount) || 0}`;
   const alreadyOnTaxTab = new Set(dutyTaxRows.map((t) => dutyKey(t.label, t.docCurrencyAmt)));
 
-  const costs = (d.lines || [])
+  // Keyed against the purchase order the invoice is ONE line for the goods, credit, against
+  // "<supplier>,INV.<invoice no>" — not one line per product. The eleven KIMEX rows SAP showed in
+  // red were this document sent the old way.
+  const poGoodsTotal = Number(d.header.totalAmount) || 0;
+  const poGoodsRow = isInventoryPoDoc(d) && poGoodsTotal !== 0
+    ? [row({
+        glAccount: GL_PO_GOODS,
+        drCr: 'C',
+        amount: poGoodsTotal,
+        assignment: poRef,
+        itemText: text(itemTextFor(d.header)),
+      })]
+    : [];
+
+  const costs = isInventoryPoDoc(d) ? poGoodsRow : (d.lines || [])
     // VAT and withholding rows live in their own tabs; they come back below, reviewed, rather
     // than twice — once raw from the read and once from the tab.
     .filter((l) => !['VAT', 'WHT'].includes(String(l.extCode || '').toUpperCase()))
@@ -386,10 +419,451 @@ return moveDutyToGl({ ...d, header: { ...d.header, glItems: items } });
 // only the document-level default. Change this constant when Finance settles on another code.
 const HEADER_TAX_CODE = 'VX';
 
+/* Which input-tax code a document carries, decided by the SAP vendor code — per Finance:
+     vendor 1xxxxxx  = a Thai supplier  -> V1, input VAT 7%, and SAP works the tax out itself
+                                           ("Calculate Tax" ticked, as MIRO does for a domestic
+                                           invoice with one rate)
+     vendor 2xxxxxx  = an overseas supplier -> VX, no input VAT on the invoice at all; the import
+                                           VAT comes separately on the Customs receipt
+   Unknown or unmatched vendor: left alone rather than guessed, since the wrong code either books
+   input VAT that does not exist or drops VAT the company is entitled to claim. */
+function taxDefaultsForVendor(vendorCode: string): { taxCode: string; calculateTax: string } | null {
+  const code = vendorCode.trim();
+  if (/^1\d/.test(code)) return { taxCode: 'V1', calculateTax: 'X' };
+  if (/^2\d/.test(code)) return { taxCode: HEADER_TAX_CODE, calculateTax: '' };
+  return null;
+}
+
 // Business Place = branch for Thai tax purposes. Per the SAP training material both company
 // codes (1000 MGT, 2000 GLC) have only Head Office = 0000, so it is filled in rather than left
 // for the user; a branch document can still be changed by hand.
 const HEAD_OFFICE_BUSINESS_PLACE = '0000';
+
+// Which way the invoice is keyed is decided by the Document Type the person picked on import,
+// not by hunting through the Reference Document list afterwards:
+//   Inventory (Delivery)        -> Delivery Note      -> the delivery being invoiced (13,751.73)
+//   Inventory (Purchase Order)  -> Purchase Order     -> the goods the PO covers (22,798.00)
+// Everything else keeps Delivery Note. Only an empty field is filled, so a choice someone made by
+// hand on the tab is never overwritten.
+const INVENTORY_PO_CATEGORY = 'INVENTORY_PO';
+
+/** The item text Finance writes on every row: the supplier's short name, then the invoice number
+ *  — "KIMEX,INV.2230000581", the same shape as "PILOT,INV.INCI26081151" on posted document
+ *  5100001269. The PO number stands in when the supplier's own invoice number was not read. */
+function firstWordOf(name: unknown): string {
+  const n = String(name ?? '').trim();
+  const cut = n.search(/[\s,]/);
+  return (cut > 0 ? n.slice(0, cut) : n).toUpperCase();
+}
+
+/** The supplier's abbreviation, typed by the user on the Vendor card (ocr.Vendor.ShortName) and
+ *  kept on the header as vendorShortName; the first word of the name only until one is added
+ *  (AP, 2026-11-12: "KCC,INV.KCCCI260715-012" — abbreviation, INV., the supplier's invoice no). */
+/** MGT shipping text: the first two words of the goods supplier ("GOOD EARTH" out of "GOOD EARTH
+ *  OILS PTY LTD"), " Inv. ", the goods supplier's invoice number (INV-0498), the PO only when that
+ *  was not read. Mirrors SupplierInvoicePayload.MgtShippingText. */
+function mgtShippingText(h: Record<string, any>): string {
+  const supplier = String(h.goodsSupplier ?? '').trim() || String(h.vendorName ?? '').trim();
+  // Up to the first bracket or legal suffix, at most two words: "HUNTSMAN (SINGAPORE) PTE LTD."
+  // → "HUNTSMAN" (PRD 5100000747), "GOOD EARTH …" → "GOOD EARTH" (same rule as the backend).
+  const STOP = new Set(['PTE', 'PTY', 'LTD', 'LIMITED', 'CO', 'COMPANY', 'CORP', 'CORPORATION', 'INC', 'PLC', 'PCL',
+    'PUBLIC', 'SDN', 'BHD', 'GMBH', 'AG', 'SA', 'LLC', 'BV', 'NV', 'SPA', 'SRL', 'KK', 'TBK']);
+  const words: string[] = [];
+  // Indonesian names lead with PT ("PT.FINACHEM ADIJAYA PRIMA"): the prefix is not the name.
+  for (const w of supplier.toUpperCase().trim().replace(/^PT(\.\s*|\s+)/, '').split(/[\s,]+/).filter(Boolean)) {
+    if (w.startsWith('(') || STOP.has(w.replace(/\.+$/, ''))) break;
+    words.push(w);
+    if (words.length === 2) break;
+  }
+  const name = words.join(' ');
+  const no = String(h.goodsInvoiceNo ?? '').trim() || String(h.poRef ?? '').split(/[,\s]+/)[0] || '';
+  return name && no ? `${name} Inv. ${no}` : name || no;
+}
+
+function itemTextFor(h: Record<string, any>): string {
+  const vendor = String(h.vendorShortName ?? '').trim().toUpperCase() || firstWordOf(h.vendorName);
+  const invoiceNo = String(h.invoiceNo ?? '').trim() || String(h.poRef ?? '').trim();
+  if (!vendor) return invoiceNo ? `INV.${invoiceNo}` : '';
+  return invoiceNo ? `${vendor},INV.${invoiceNo}` : vendor;
+}
+
+/** The PO item an invoice line bills, by the same rule the backend uses when it posts: the
+ *  lot/article code first, then the opening words of the description. Returns undefined rather
+ *  than a near-miss — a wrong item number posts the invoice against the wrong goods. */
+function matchPoItem(items: SapPurchaseOrderItem[], line: DocLine): SapPurchaseOrderItem | undefined {
+  const code = String(line.extCode ?? '').trim();
+  if (code.length >= 4) {
+    const hit = items.find(
+      (i) =>
+        i.material.toUpperCase().includes(code.toUpperCase())
+        || i.text.toUpperCase().includes(code.toUpperCase()),
+    );
+    if (hit) return hit;
+  }
+  const words = String(line.desc ?? '').split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    const needle = words.slice(0, 2).join(' ').toUpperCase();
+    const hit = items.find((i) => i.text.toUpperCase().startsWith(needle));
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/* Which PO item does each invoice line bill?
+
+   Decided by the MONEY first, because that is the only thing both documents state in the same
+   terms: a PO item's quantity x net price is what the supplier may bill for it. On PO 2230000031
+   that settles all eleven lines on its own, including the trap the names set — the PO carries
+   material KIM0322-KR-S01 twice, "ROAD V8" at 25.00 (item 10) and "MY ROAD V8" at 24.50 (item
+   120), and the invoice bills 7,350 for 300 KG, which is 24.50. By name or by position that line
+   goes to item 10 and SAP posts against the wrong goods at the wrong price.
+
+   Only a UNIQUE hit counts. Two PO items worth the same amount leave the line for the next pass,
+   and a line that nothing identifies is left blank rather than given a number that looks checked.
+   Each PO item is used once: SAP answers a repeat with M8/321 "Document contains same order item
+   more than once" and takes nothing. */
+function matchLinesToPoItems(
+  lines: DocLine[],
+  items: SapPurchaseOrderItem[],
+): Map<number, SapPurchaseOrderItem> {
+  const out = new Map<number, SapPurchaseOrderItem>();
+  const unused = [...items];
+  const billable = lines
+    .map((l, i) => ({ l, i }))
+    .filter(({ l }) => !['VAT', 'WHT', 'DUTY'].includes(String(l.extCode || '').toUpperCase()))
+    .filter(({ l }) => (Number(l.amount) || 0) !== 0);
+  const take = (i: number, hit: SapPurchaseOrderItem) => {
+    out.set(i, hit);
+    const at = unused.indexOf(hit);
+    if (at >= 0) unused.splice(at, 1);
+  };
+  const value = (it: SapPurchaseOrderItem) => it.quantity * it.netPrice;
+  const sameMoney = (it: SapPurchaseOrderItem, amount: number) =>
+    Math.abs(value(it) - amount) <= 0.01;
+
+  // 1) amount AND quantity — the strongest statement either document makes.
+  for (const { l, i } of billable) {
+    const amount = Number(l.amount) || 0;
+    const qty = Number(l.qty) || 0;
+    const hits = unused.filter(
+      (it) => sameMoney(it, amount)
+        && (qty === 0 || Math.abs(it.quantity - qty) <= 0.001),
+    );
+    if (hits.length === 1) take(i, hits[0]);
+  }
+  // 2) the article code the read found, then the opening words — the same rule the backend uses.
+  for (const { l, i } of billable) {
+    if (out.has(i)) continue;
+    const hit = matchPoItem(unused, l);
+    if (hit) take(i, hit);
+  }
+  // 3) the amount alone, for a line whose quantity was read in a different unit.
+  for (const { l, i } of billable) {
+    if (out.has(i)) continue;
+    const hits = unused.filter((it) => sameMoney(it, Number(l.amount) || 0));
+    if (hits.length === 1) take(i, hits[0]);
+  }
+  return out;
+}
+
+/** The purchase order this invoice is posted against. MIRO's own "Purchasing Order" box (the one
+ *  on the PO Reference tab, header.PurchasingOrder) is the SAP purchase order and wins; header
+ *  poRef is the reference number the reader picked up off the shipping bundle, which is only the
+ *  same thing when the supplier quoted our PO number back at us. They were not the same on the
+ *  KIMEX bundle (PO 2230000020 against reference 2230000581), and looking the wrong one up is why
+ *  "Assign all" found no items. */
+function poNumberOf(h: Record<string, any>): string {
+  // A bundle for several POs reads "2230000511, 2230000604, 2230000605"; the first stands for it
+  // wherever one PO is asked for (same rule as the backend's PoNumber).
+  const all = docPosOf(h);
+  if (all.length > 1) return all[0];
+  return String(h.PurchasingOrder ?? '').trim() || String(h.poRef ?? '').trim();
+}
+
+/** Every purchase order of a shipping bundle, in the order that builds the SAP Assignment and
+ *  Text ("2230000511,604,605"): the order set on the PO Reference tab (header.poOrder), else the
+ *  FORMs' MEMO order (header.poList), else as written in the PO box. Mirrors the backend. */
+function docPosOf(h: Record<string, any>): string[] {
+  const out: string[] = [];
+  const add = (v: unknown) => {
+    for (const m of String(v ?? '').match(/\b\d{10}\b/g) ?? []) if (!out.includes(m)) out.push(m);
+  };
+  if (Array.isArray(h.poOrder)) h.poOrder.forEach(add);
+  if (Array.isArray(h.poList)) h.poList.forEach((e: any) => add(e?.po));
+  // One PO in the Purchasing Order box replaces the header's PO (a TEST PO standing in for the
+  // printed one) — it is not a second PO of the bundle (same rule as the backend's PoNumbers).
+  const box = String(h.PurchasingOrder ?? '').match(/\b\d{10}\b/g) ?? [];
+  // Also over ONE PO the read left in poOrder/poList (2130000164 printed, 2130000044 typed).
+  if (out.length <= 1 && box.length === 1) return [box[0]];
+  add(h.PurchasingOrder);
+  add(h.poRef);
+  return out;
+}
+
+/** The PO of the FORM a cost row was read from (extra.poRef), '' when the row names none. */
+function poOfLine(l: DocLine): string {
+  return /\d{10}/.exec(String((l.extra as Record<string, unknown> | undefined)?.poRef ?? ''))?.[0] ?? '';
+}
+
+function isInventoryPoDoc(d: DocModel): boolean {
+  return String(d.apDocCategory ?? '').trim().toUpperCase() === INVENTORY_PO_CATEGORY;
+}
+
+function usesMiroGoodsPostingDate(d: DocModel): boolean {
+  return d.module === 'AP' && isInventoryPoDoc(d)
+    && !['2', '3'].includes(String(d.header.refDocType ?? '').trim());
+}
+
+/* MIRO's Reference Document is the PURCHASE ORDER for goods and for planned delivery costs alike;
+   which of the two is billed is the Reference Document Category / Layout ("Planned delivery
+   costs"). It used to default to "Delivery Note (Goods Only)" on a delivery-cost document, which
+   read as if the document had turned into a goods invoice (AP, 2026-11-16, document #963). */
+function refDocumentFor(_d: DocModel): string {
+  return 'PO';
+}
+
+/* Fills the PO item on every goods line that has none, as position x 10 (10, 20, 30 ...) — the
+   numbering SAP uses when a purchase order's items were never deleted while it was being written.
+
+   It is a GUESS and is marked as one: each line it touches also gets extra.sapPoItemAuto, which
+   the PO Reference tab shows as an "auto" badge instead of the assigned tick, and which is cleared
+   the moment somebody types over the number. PO 2230000581 runs 10..110 straight through, but
+   2230000020 runs 10, 40, 50, 60 — a deleted item leaves a hole and every number after it is
+   wrong, which SAP reports as "M8/036 PO item 00001 does not exist", naming neither the line nor
+   the reason. The badge is what keeps a guessed number distinguishable from a checked one.
+
+   Seeded at load rather than left to a button because the button was missed: the grey placeholder
+   showing the same number read as "already filled in", so the table sat at 0 of 11 assigned while
+   looking complete. */
+function seedPoItems(d: DocModel): DocModel {
+  if (d.module !== 'AP' && d.module !== 'II') return d;
+  const h = d.header as Record<string, unknown>;
+  // Planned delivery costs are not assigned line by line the way goods are: they are settled by
+  // naming the PO's condition, and the purchase order has no item that corresponds to "STORAGE
+  // CHARGE". Numbering them 10, 20, 30 ... produced seven "auto" rows and a warning banner for
+  // work that does not exist on this kind of document.
+  if (String(h.refDocType ?? '').trim() === '2') return d;
+  const poRef = String(h.PurchasingOrder ?? h.poRef ?? '').trim();
+  if (!poRef || !Array.isArray(d.lines)) return d;
+  // The goods receipt's own line number, filled on the same terms and for the same reason: the
+  // GR Item column showed a grey 1, 2, 3 ... that was only a placeholder, so eleven boxes looked
+  // filled while every one of them was empty. Only where a material document is named — without
+  // one SAP must not be sent a GR reference at all.
+  const hasMatDoc = String(h.refMatDoc ?? '').trim().length > 0;
+  let touched = false;
+  const lines = d.lines.map((l, i) => {
+    const extra = (l.extra ?? {}) as Record<string, unknown>;
+    // A PO item already there does not mean the GR item is: they are filled from different places
+    // and a document saved before the GR column existed has the first without the second.
+    if (String(extra.sapPoItem ?? '').trim()) {
+      if (!hasMatDoc || String(extra.sapGrItem ?? '').trim()) return l;
+      touched = true;
+      return { ...l, extra: { ...extra, sapGrItem: String(i + 1), sapGrItemAuto: '1' } };
+    }
+    // Tax and withholding rows are not goods and never name a PO item.
+    if (['VAT', 'WHT', 'DUTY'].includes(String(l.extCode ?? '').toUpperCase())) return l;
+    touched = true;
+    const next: Record<string, string> = {
+      ...(extra as Record<string, string>), sapPoItem: String((i + 1) * 10), sapPoItemAuto: '1',
+    };
+    if (hasMatDoc && !String(extra.sapGrItem ?? '').trim()) {
+      next.sapGrItem = String(i + 1);
+      next.sapGrItemAuto = '1';
+    }
+    return { ...l, extra: next };
+  });
+  return touched ? { ...d, lines } : d;
+}
+
+/* The Text box on Basic Data — SAP's BKTXT, what Finance reads in the supplier line-item list.
+   It is the same string the G/L rows carry as Item Text ("KIMEX,INV.2230000581"), so it is
+   filled from the first non-tax G/L row rather than typed again; with no G/L rows at all — a
+   PO-keyed document posts the goods against the purchase order, not as G/L lines — it is built
+   from the header the same way those rows are. Cut to 25 because that is all SAP keeps, so what
+   the box shows is what gets posted. Only an empty box is filled. */
+function seedHeaderText(d: DocModel): DocModel {
+  if (d.module !== 'AP' && d.module !== 'II') return d;
+  const h = d.header as Record<string, any>;
+  if (String(h.headerText ?? '').trim()) return d;
+  const taxAccounts = [GL_INPUT_TAX, GL_DEFERRED_INPUT_TAX].filter(Boolean);
+  const fromGl = ((h.glItems as Array<Record<string, any>>) || [])
+    .filter((g) => !taxAccounts.includes(String(g.glAccount ?? '').trim()))
+    .map((g) => String(g.itemText ?? '').trim())
+    .find((t) => t.length > 0 && t.toUpperCase() !== 'WHT');
+  // MGT shipping: "GOOD EARTH Inv. INV-0498" (goods supplier + Inv. + its invoice no), the text
+  // the API posts on every line (PRD 5100000596). Goods documents keep the old rule.
+  const text = (isInventoryPoDoc(d) ? (fromGl || itemTextFor(h)) : (mgtShippingText(h) || fromGl || itemTextFor(h))).slice(0, 25);
+  if (!text) return d;
+  return { ...d, header: { ...h, headerText: text } };
+}
+
+/* The PO condition a cost line settles, worked out from the document itself — no PO lookup.
+   The FORM SHIPPING EXPENSE sheet files every row under a COSTS heading (Local / Fee / Insurance /
+   Overseas, read into extra.costType), and that heading is the condition: Local is ZLH1 Local
+   Handling, Fee ZFE2, Insurance ZINS, Overseas ZOVS. A few charges are named more precisely by the
+   row itself (EXCISE → ZED1 Excise Duty, import duty → ZIM1), so the description is checked first.
+   Tax and withholding rows settle no condition. Empty when nothing on the line says. */
+const COST_TYPE_CONDITION: Record<string, string> = {
+  LOCAL: 'ZLH1', FEE: 'ZFE2', INSURANCE: 'ZINS', OVERSEAS: 'ZOVS', FREIGHT: 'ZFRE',
+};
+function conditionFromDocument(l: DocLine): string {
+  const ext = String(l.extCode ?? '').trim().toUpperCase();
+  if (ext === 'VAT' || ext === 'WHT') return '';
+  const extra = (l.extra ?? {}) as Record<string, unknown>;
+  const desc = String(l.desc ?? '').toUpperCase();
+  if (/^\s*(VAT|WITHHOLDING)/.test(desc)) return '';
+  if (/EXCISE|สรรพสามิต/.test(desc)) return 'ZED1';
+  if (ext === 'DUTY' || /IMPORT\s*DUTY|อากรขาเข้า/.test(desc)) return 'ZIM1';
+  if (/INSURANCE|ประกัน/.test(desc)) return 'ZINS';
+  // Freight is its own PO condition (ZFRE Freight (Val), PO 2130000164: 695.06 AUD); the MGT form
+  // lists it on its own row of the VENDOR CODE block. It used to fall through to ZLH1 below.
+  if (/FREIGHT|ค่าระวาง/.test(desc)) return 'ZFRE';
+  const byHeading = COST_TYPE_CONDITION[String(extra.costType ?? '').trim().toUpperCase()];
+  if (byHeading) return byHeading;
+  if (/OVERSEA/.test(desc)) return 'ZOVS';
+  if (/\bFEE\b|ค่าธรรมเนียม/.test(desc)) return 'ZFE2';
+  // A forwarder's bill is local handling unless it says otherwise: DO, storage, trucking,
+  // labour, shipping service, EDI … are all filed under Local on the form.
+  return 'ZLH1';
+}
+
+/* Fills the condition on every cost line of a delivery-cost document that has none, from the
+   document (above). Marked extra.deliveryCondAuto so "Assign all" may still correct it against
+   the purchase order; a condition the person picked is never touched. */
+function seedDeliveryConditions(d: DocModel): DocModel {
+  if (d.module !== 'AP' && d.module !== 'II') return d;
+  if (!['2', '3'].includes(String(d.header.refDocType ?? '').trim())) return d;
+  if (!Array.isArray(d.lines)) return d;
+  let touched = false;
+  const lines = d.lines.map((l) => {
+    const extra = (l.extra ?? {}) as Record<string, unknown>;
+    if (String(extra.deliveryCondType ?? '').trim()) return l;
+    if (!(Number(l.amount) || 0)) return l;
+    const cond = conditionFromDocument(l);
+    if (!cond) return l;
+    touched = true;
+    return { ...l, extra: { ...extra, deliveryCondType: cond, deliveryCondAuto: '1' } };
+  });
+  return touched ? { ...d, lines } : d;
+}
+
+function seedRefDocument(d: DocModel): DocModel {
+  if (d.module !== 'AP' && d.module !== 'II') return d;
+  const h = d.header;
+  const poRef = String(h.poRef ?? '').trim();
+  const next: Record<string, any> = {};
+  if (!String(h.refDocument ?? '').trim()) next.refDocument = refDocumentFor(d);
+  // Documents seeded with the old default are moved over (nothing reads this value but the screen).
+  else if (String(h.refDocument).trim() === 'DELIVERY_NOTE' && !isInventoryPoDoc(d)
+    && !['POSTED', 'PARTIAL', 'POSTING', 'SPLIT'].includes(String(d.status))) next.refDocument = 'PO';
+  // MIRO's Reference Document Category is the same choice the person already made on import, so it
+  // follows it: against the purchase order = the goods ("1"), by the delivery = the delivery costs
+  // ("2"). Only seeded when the read left it blank.
+  // The Document Type chosen on import decides it. The reader also guesses refDocType from the page
+  // (VisionPrompt), and on a forwarder's bill of DO / storage / trucking it can answer "1" — which
+  // turned a "Planned delivery costs" document into a goods invoice with PO items 10, 20, 30 guessed
+  // by position (document #877). A guess that contradicts the category is corrected; "3" (both) is
+  // left alone because it is a real choice on either.
+  const curRefType = String(h.refDocType ?? '').trim();
+  const cat = String(d.apDocCategory ?? '').trim().toUpperCase();
+  const wantRefType = isInventoryPoDoc(d) ? '1' : cat === 'INVENTORY' ? '2' : '';
+  if (!curRefType) next.refDocType = isInventoryPoDoc(d) ? '1' : '2';
+  else if (wantRefType && curRefType !== '3' && curRefType !== wantRefType) next.refDocType = wantRefType;
+  // MIRO's PO Reference tab has its own Purchasing Order box, holding the same number the header
+  // already carries. Nothing filled it, so it sat empty on every PO document and had to be typed
+  // again by hand.
+  if (poRef && !String(h.PurchasingOrder ?? '').trim()) next.PurchasingOrder = poRef;
+  // The supplier's own invoice number — SAP keeps it as the document's Reference, and the PO
+  // Reference tab refuses to agree without it. On a shipping bundle the reader does read it, but
+  // under its own name: header.goodsInvoiceNo is the INVOICE NO. box at the head of FORM SHIPPING
+  // EXPENSE ("2230000581" on the KIMEX bundle), while header.invoiceNo — which the reader fills
+  // from the main supplier's tax invoice — stays empty. So the number was on the document all
+  // along and the tab still complained that it was missing.
+  // Goods documents only: on a delivery-cost document the invoice is the forwarder's own, and the
+  // goods supplier's number would be the wrong one to post against.
+  // poRef stands behind it: on these bundles the reference the reader picked up IS the supplier's
+  // invoice number (2230000581 on the KIMEX one, against purchase order 2230000020), and every
+  // export already falls back to it the same way — Or(invoiceNo, poRef).
+  // AP, 2026-11-12 (#929): the goods supplier's invoice is the import declaration's
+  // "INVNO.KCCCI260715-012", and the bundle's file name carries it too —
+  // "C-MatDoc_5000002086_KCCCI260715-012.pdf". A PO number (2230xxxxxx) is never the invoice;
+  // an Invoice No. that is only the PO is replaced, one somebody typed otherwise is kept.
+  const looksLikePo = (v: string) => !!v && (v === poRef || /^2[12]30\d{6}$/.test(v));
+  const fromFile = /MatDoc[_\s-]*\d{6,12}[_\s-]+([A-Z0-9][A-Z0-9\-\/]{3,})/i.exec(
+    String(d.fileName ?? '').replace(/\.[a-z0-9]+$/i, ''))?.[1] ?? '';
+  const readGoodsNo = String((h as Record<string, any>).goodsInvoiceNo ?? '').trim();
+  const realGoodsNo = [readGoodsNo, fromFile].find((v) => v && !looksLikePo(v)) ?? '';
+  const goodsInvoiceNo = realGoodsNo || readGoodsNo || poRef;
+  const curInvoiceNo = String(h.invoiceNo ?? '').trim();
+  if (isInventoryPoDoc(d) && goodsInvoiceNo && (!curInvoiceNo || (looksLikePo(curInvoiceNo) && realGoodsNo
+    && !['POSTED', 'PARTIAL', 'POSTING', 'SPLIT'].includes(String(d.status))))) {
+    next.invoiceNo = goodsInvoiceNo;
+  }
+  // The goods-receipt material document, needed whenever the PO item uses GR-based invoice
+  // verification. The bundle is filed under it — "A-MatDoc_5000002095_2230000581.pdf" — so the
+  // number is taken from the file name rather than typed again.
+  // ...but only where a goods receipt can even be referenced. A domestic purchase order
+  // (vendor 1xxxxxx) is not GR-based here, and SAP refuses the invoice outright when the fields
+  // are filled anyway: "Only fill fields 'ReferenceDocument, -FiscalYear, -Item' ... if GR-based
+  // IV is active". So the number is seeded for overseas purchases only, where it is required.
+  const vendorForGr = String((d as Record<string, any>).partnerCode ?? h.vendorCode ?? '');
+  if (!String(h.refMatDoc ?? '').trim() && !/^1\d/.test(vendorForGr.trim())) {
+    const m = /MatDoc[_\s-]*(\d{6,12})/i.exec(String(d.fileName ?? ''));
+    if (m) next.refMatDoc = m[1];
+  }
+  // The material document's own fiscal year — the YEAR THE GOODS RECEIPT WAS POSTED, which is not
+  // always the invoice's. It used to sit empty behind a grey placeholder, so it looked filled
+  // while the posting quietly fell back to the invoice's year; SAP then rejects the triple with
+  // M8/429 "Goods receipt item <doc> <year> 0001 is invalid", naming a year nobody chose.
+  // Seeded visibly so a wrong one can be seen and corrected.
+  const matDocForYear = String(next.refMatDoc ?? h.refMatDoc ?? '').trim();
+  if (matDocForYear && !String(h.refMatDocYear ?? '').trim() && !usesMiroGoodsPostingDate(d)) {
+    const raw = String(h.postingDate ?? h.invoiceDate ?? '').trim();
+    const yr = /^(\d{4})/.exec(raw)?.[1] ?? String(new Date().getFullYear());
+    next.refMatDocYear = yr;
+  }
+  // Keyed against the purchase order, the document total IS the PO's goods total — both are the
+  // Total Amount of the same PURCHASE ORDER page — so the comparison box is filled from it when
+  // the read did not return it on its own.
+  if (isInventoryPoDoc(d) && !(Number(h.poTotalAmount) || 0)) {
+    // The header total if the read produced one, otherwise the goods lines themselves — on the
+    // KIMEX bundle neither poTotalAmount nor totalAmount came back, so the comparison box sat
+    // empty and the tab complained about it with nothing the person could do.
+    const fromLines = (d.lines || []).reduce((a, l) => a + (Number(l.amount) || 0), 0);
+    const amount = Number(h.totalAmount) || fromLines;
+    if (amount) next.poTotalAmount = amount;
+  }
+  if (!Object.keys(next).length) return d;
+  return { ...d, header: { ...h, ...next } };
+}
+
+/** Does the goods invoice agree with our purchase order? A PO-referenced MIRO is posted against
+ *  the PO, so the purchase order has to be known, the supplier's own invoice number has to be
+ *  there (SAP keeps it as the document's reference) and the goods total has to match the PO —
+ *  22,798.00 against PO 2230000020 on the KIMEX bundle. The invoice number is NOT compared with
+ *  the PO number: those matched on that one bundle by coincidence. Returns null when there is
+ *  nothing to compare yet. */
+function poReferenceCheck(h: Record<string, any>): { ok: boolean; lines: string[] } | null {
+  if (String(h.refDocument ?? '').trim() !== 'PO') return null;
+  const poNo = poNumberOf(h);
+  const invNo = String(h.invoiceNo ?? '').trim();
+  const poAmt = Number(h.poTotalAmount) || 0;
+  const docAmt = Number(h.totalAmount) || 0;
+  if (!poNo && poAmt === 0) return null;
+  const lines: string[] = [];
+  if (!poNo) lines.push('ยังไม่มีเลขใบสั่งซื้อในช่อง Purchasing Order');
+  if (!invNo) lines.push('ยังไม่มีเลขที่ใบแจ้งหนี้ของผู้ขาย (Invoice No.)');
+  // Planned delivery costs bill the PO's freight / handling / insurance conditions, not its goods:
+  // 40,300 of import costs against PO 2130000164 is right while the PO's goods are 40,000 AUD
+  // (AP, 2026-11-16). Only a goods invoice is held to the PO total.
+  const deliveryCosts = String(h.refDocType ?? '').trim() === '2';
+  if (!deliveryCosts && poAmt > 0 && docAmt > 0 && Math.abs(poAmt - docAmt) > 0.005) {
+    lines.push(`ยอดในเอกสาร ${docAmt.toLocaleString()} ไม่ตรงกับยอดตามใบสั่งซื้อ ${poAmt.toLocaleString()}`);
+  }
+  // No complaint when the PO's own total is not known: it is only known once the purchase order
+  // has been read from SAP, which is a separate thing from the invoice being right.
+  return { ok: lines.length === 0, lines };
+}
 
 function seedHeaderTaxCode(d: DocModel): DocModel {
   if (d.module !== 'AP' && d.module !== 'II') return d;
@@ -397,14 +871,39 @@ function seedHeaderTaxCode(d: DocModel): DocModel {
   // Per Finance, the vendor branch on these documents is always head office, so an empty Branch
   // is filled rather than left for the person to type the same four characters every time.
   const branch = String(d.header.branch ?? '').trim() || HEAD_OFFICE_BUSINESS_PLACE;
-  if (
-    d.header.taxCode === HEADER_TAX_CODE
-    && d.header.businessPlace === businessPlace
-    && d.header.branch === branch
-  ) {
-    return d;
+
+  // The tax code follows the vendor, and it is SEEDED, not forced: this used to write VX over
+  // the header on every load, so a domestic invoice silently went out as exempt and the input
+  // VAT vanished. A code already on the document — read, or chosen by the person — stays.
+  // ...and only on a GOODS document. A delivery bundle carries one tax invoice per supplier —
+  // some deferred (D1, the tax invoice is not in hand yet), some input (V1) — and its cost lines
+  // are exempt (VX) because the tax lives on the Tax tab, one row per invoice. Letting the
+  // "vendor 1xxxxxx = V1" rule touch those would overwrite codes the read got right.
+  const vendor = String((d as Record<string, any>).partnerCode ?? d.header.vendorCode ?? '');
+  let byVendor = isInventoryPoDoc(d) ? taxDefaultsForVendor(vendor) : null;
+  // MGT Accounting (Ariya, 2026-11-17), goods: a Thai supplier's tax invoice at 7% is V1 with
+  // "Calculate Tax" ticked; at 0% it is VX. A domestic invoice the read found no VAT on is the 0% case.
+  if (byVendor?.taxCode === 'V1' && !(Number(String(d.header.vatAmount ?? '').replace(/,/g, '')) > 0)) byVendor = { taxCode: 'VX', calculateTax: '' };
+  const next: Record<string, any> = {};
+  if (!String(d.header.taxCode ?? '').trim()) {
+    next.taxCode = byVendor?.taxCode ?? HEADER_TAX_CODE;
+    // Only alongside a tax code we just decided: "Calculate Tax" changes what SAP posts.
+    if (byVendor) next.calculateTax = byVendor.calculateTax;
   }
-  return { ...d, header: { ...d.header, taxCode: HEADER_TAX_CODE, businessPlace, branch } };
+  // MGT Accounting (AP, 2026-11-17): an overseas supplier's invoice (vendor 2xxxxxx) is dated the
+  // day it is keyed, i.e. the Posting Date; a domestic one keeps the date printed on it. The
+  // printed date is kept in supplierInvoiceDate. Done once, so a date typed afterwards stays.
+  const postingDate = String(d.header.postingDate ?? '').trim();
+  if (isInventoryPoDoc(d) && /^2\d/.test(vendor.trim()) && postingDate
+    && !String(d.header.supplierInvoiceDate ?? '').trim()
+    && String(d.header.invoiceDate ?? '').trim() !== postingDate) {
+    next.supplierInvoiceDate = String(d.header.invoiceDate ?? '').trim() || '-';
+    next.invoiceDate = postingDate;
+  }
+  if (d.header.businessPlace !== businessPlace) next.businessPlace = businessPlace;
+  if (d.header.branch !== branch) next.branch = branch;
+  if (!Object.keys(next).length) return d;
+  return { ...d, header: { ...d.header, ...next } };
 }
 
 // Branch is four digits, head office 0000 — per Finance. A five-digit value (an older document,
@@ -416,6 +915,7 @@ function padBranch(value: unknown): string {
 
 function seedTaxItems(d: DocModel): DocModel {
   if (d.module !== 'AP' && d.module !== 'II') return d;
+  const autoTaxRate = d.module === 'AP' && !['POSTED', 'SPLIT', 'PARTIAL', 'POSTING'].includes(String(d.status));
   // Rows the user already has stay as they are — only a row with no D/C at all gets the S default.
   if (d.header.taxItems && d.header.taxItems.length) {
     const items = d.header.taxItems.map((t: Record<string, unknown>) => {
@@ -424,7 +924,7 @@ function seedTaxItems(d: DocModel): DocModel {
       // here so the screen and the exported file are in English without needing a re-read.
       const en = agencyNameEn(row.issuerName);
       if (en !== String(row.issuerName ?? '')) row.issuerName = en;
-      return row;
+      return autoTaxRate ? fillTaxBaseAndRate(row) : row;
     });
     // Duty rows that are not on the Tax tab yet are appended rather than ignored: a document read
     // before duties were recognised has its VAT row already, so the whole seed used to be skipped
@@ -486,7 +986,7 @@ function seedTaxItems(d: DocModel): DocModel {
     taxDocDate: String(src?.extra?.taxDocDate ?? ''),
     baseAmount:
       Number(src?.extra?.baseAmount) ||
-      (value > 0 && rate ? Math.round((value / (rate / 100)) * 100) / 100 : 0),
+      (!autoTaxRate && value > 0 && rate ? Math.round((value / (rate / 100)) * 100) / 100 : 0),
   });
   // A shipping bundle carries VAT on several invoices; the read returns one "VAT" line per
   // invoice, so seed a tax row for each instead of a single row for one page's VAT.
@@ -509,7 +1009,8 @@ function seedTaxItems(d: DocModel): DocModel {
   };
   const vatRows = vatLines.length
     ? vatLines
-        .map((l) => mkRow(Number(l.amount) || 0, kindOf(l), String(l.extra?.vendorCode ?? ''), 'Input VAT', l))
+        .map((l) => mkRow(Number(l.amount) || 0, kindOf(l), String(l.extra?.vendorCode ?? ''),
+          kindOf(l) === 'DEFERRED' ? 'Deferred Input VAT' : 'Input VAT', l))
         .filter((r) => r.docCurrencyAmt > 0)
     : [mkRow(amt, onInvoice ? 'DEFERRED' : 'INPUT')];
   // Customs charges (import duty, excise, interior tax) are not items on the FORM, so the read
@@ -524,7 +1025,7 @@ function seedTaxItems(d: DocModel): DocModel {
     .map((r) => ({ ...r, taxCode: 'VX', taxRate: '0' }));
   const rows = linkDutyRows(fillMissingTaxIds([...vatRows, ...dutyRows]));
   if (!rows.length) return d;
-  return { ...d, header: { ...d.header, taxItems: rows } };
+  return { ...d, header: { ...d.header, taxItems: autoTaxRate ? rows.map(fillTaxBaseAndRate) : rows } };
 }
 
 // A tax invoice from the same issuer appears more than once in a bundle (a government receipt
@@ -603,8 +1104,9 @@ function customerMaterialCoversLine(m: Record<string, any>, line: { extCode?: st
 export default function DocumentPage() {
   const { docId } = useParams<{ docId: string }>();
   const id = Number(docId);
+  const activeDocumentId = useRef(id);
   const navigate = useNavigate();
-  const { guard, showToast } = useAppState();
+  const { guard, showToast, busy } = useAppState();
   const { ocrProviders, loadOcrProviders, apDocCategories, loadApDocCategories, masters, loadMasters } =
     useMeta();
   const { me } = useOutletContext<{ me: Me | null }>();
@@ -642,6 +1144,10 @@ export default function DocumentPage() {
     soldToSapCode: String(map?.header.customer?.sapCode || map?.header.customer?.code || ''),
     salesOrg: isMgt ? '1000' : '2000',
   });
+  const recalBaseline = useRef<DocModel | null>(null);
+  const [recalculated, setRecalculated] = useState<DocModel | null>(null);
+  const [recalVersion, setRecalVersion] = useState(0);
+  const [savingRecal, setSavingRecal] = useState(false);
 
   // Keep the working document's salesOrg in step with the active company view. The /map, /payload
   // and /post requests all send doc.header, and the backend resolves the company from
@@ -679,8 +1185,23 @@ export default function DocumentPage() {
   // <iframe src="/api/..."> cannot send that header — the request came back 401 and the viewer was
   // simply blank. Fetch it with the token instead and hand the iframe/img a blob URL.
   const [fileUrl, setFileUrl] = useState<string | null>(null);
+  // "View document": the page pictures with a frame around each value read ('frames'), or the
+  // original file in the browser's viewer ('file'). Frames when the read recorded positions.
+  const [viewMode, setViewMode] = useState<'frames' | 'file'>('frames');
   const [fileErr, setFileErr] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  // The purchase order read from SAP for the PO Reference tab, and whether a read is in flight.
+  const [poSapItems, setPoSapItems] = useState<SapPurchaseOrderItem[]>([]);
+  // The PO's own header, kept so the screen can say whose purchase order this is before the
+  // invoice is sent against it.
+  const [poSapHead, setPoSapHead] = useState<SapPurchaseOrderHead | null>(null);
+  // The goods-receipt boxes are hidden on a domestic purchase, which is not GR-based here. Kept
+  // one click away rather than removed, because GR-based IV is a per-PO-item setting: a domestic
+  // PO could be flagged for it one day, and then the invoice cannot be posted without them.
+  const [showGrFields, setShowGrFields] = useState(false);
+  // The supplier of the SAP-document tab open under Basic Data; G/L Account Items follow it.
+  const [glTabVendor, setGlTabVendor] = useState('');
+  const [poAssigning, setPoAssigning] = useState(false);
   // Why the document could not be loaded, shown in place of a bare "Failed to load document".
   const [failedReason, setFailedReason] = useState('');
   // The three export files live behind one button so the header stays a single row — adding a
@@ -728,9 +1249,19 @@ export default function DocumentPage() {
   const [rawText, setRawText] = useState<string | null>(null);
   const [payload, setPayload] = useState<Record<string, any> | null>(null);
   const [vendorFilter, setVendorFilter] = useState('');
+  // Multi-PO shipping bundle: the PO chip picked on the PO Reference tab ('' = all POs).
+  const [selectedPo, setSelectedPo] = useState('');
   const [lineExtraIdx, setLineExtraIdx] = useState<number | null>(null);
   const [postOpen, setPostOpen] = useState(false);
+  const [supplierInvoiceReview, setSupplierInvoiceReview] = useState<SupplierInvoiceReview[] | null>(null);
+  const [selectableInvoices, setSelectableInvoices] = useState(false);
+  const [selectedInvoiceIndex, setSelectedInvoiceIndex] = useState<number | null>(null);
+  // SAP's own words when it refused the document, shown inside the confirmation dialog.
+  const [postError, setPostError] = useState<string | null>(null);
   const [posting, setPosting] = useState(false);
+  // The deferred VAT JV is being sent: the button stays disabled until SAP answers (AP, 2026-11-16).
+  const [jvPosting, setJvPosting] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
   const sapStepRef = useRef<SalesOrderStepHandle | null>(null);
   const zohoStepRef = useRef<SalesOrderStepHandle | null>(null);
   // Mapping owns the selected Deal/Ship-to seam; the Zoho Step owns preview, editable payload,
@@ -758,6 +1289,10 @@ export default function DocumentPage() {
   // Load document on mount / id change.
   useEffect(() => {
     let alive = true;
+    activeDocumentId.current = id;
+    recalBaseline.current = null;
+    setRecalculated(null);
+    setSavingRecal(false);
     setDoc(null);
     setMap(null);
     setFailed(false);
@@ -787,10 +1322,11 @@ export default function DocumentPage() {
         setFailed(true);
         return;
       }
-      // Locked to Gemini (per Megachem) — the re-OCR engine is always Gemini regardless of which
-      // engine last read the document.
+      // Re-reading always uses Gemini (ChatGPT Vision removed 4 Nov 2026), whatever read the document first.
       setReocrEngine('gemini');
-      setDoc(seedHeaderTaxCode(seedGlItems(seedTaxItems(seedWhtItems(d)))));
+      const seeded = seedHeaderText(seedDeliveryConditions(seedPoItems(seedRefDocument(seedHeaderTaxCode(seedGlItems(seedTaxItems(seedWhtItems(d))))))));
+      recalBaseline.current = seeded;
+      setDoc(seeded);
       if (d.module === 'AP') loadApDocCategories();
       try {
         const chat = await getChat(d.docId);
@@ -869,6 +1405,250 @@ export default function DocumentPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isMgt, doc?.docId, map]);
 
+  // The matched vendor's abbreviation from the master. Kept on the header (vendorShortName) so the
+  // generated texts use it; texts that were generated with the old prefix move over with it.
+  const vendorAbbr = (() => {
+    if (!doc || !masters || !map || doc.module === 'SO') return '';
+    const code = String(map.header.vendor?.code ?? '').trim();
+    const row = code ? (masters.vendors || []).find((v) => String(v.VendorCode ?? '').trim() === code) : undefined;
+    return String(row?.ShortName ?? '').trim().toUpperCase();
+  })();
+  useEffect(() => {
+    if (!doc || doc.module === 'SO' || !map) return;
+    if (['POSTED', 'SPLIT', 'PARTIAL', 'POSTING'].includes(String(doc.status))) return;
+    const hh = doc.header as Record<string, any>;
+    const prev = String(hh.vendorShortName ?? '').trim().toUpperCase();
+    if (prev === vendorAbbr) return;
+    const oldPrefix = (prev || firstWordOf(hh.vendorName)) + ',INV.';
+    const newPrefix = (vendorAbbr || firstWordOf(hh.vendorName)) + ',INV.';
+    const fix = (t: unknown, max: number) => {
+      const v = String(t ?? '');
+      return oldPrefix.length > 5 && v.toUpperCase().startsWith(oldPrefix)
+        ? (newPrefix + v.slice(oldPrefix.length)).slice(0, max)
+        : v;
+    };
+    const header: Record<string, any> = { ...hh, vendorShortName: vendorAbbr };
+    if (hh.headerText) header.headerText = fix(hh.headerText, 25);
+    if (Array.isArray(hh.glItems))
+      header.glItems = (hh.glItems as Array<Record<string, any>>).map((g) =>
+        g.itemText ? { ...g, itemText: fix(g.itemText, 50) } : g);
+    setDoc({ ...doc, header });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc?.docId, vendorAbbr, map?.header.vendor?.code]);
+
+  /* Payment tab as SAP shows it (AP, 2026-11-18, PRD 5105601505: Pyt Terms 5004 / 30 days,
+     BaselineDt 06.11.2025 = the invoice date, Due on 06.12.2025). Filled only where empty:
+     - Pyt Terms key: the words on the paper when they match ONE term of the master exactly
+       ("30 days" -> 5004), else the matched vendor's own terms from the vendor master. Sent as the
+       key, so SAP no longer falls back to whatever the PO carries (TEST took 1001, 0 days).
+     - Baseline Date: the invoice date (an overseas supplier's, vendor 2xxxxxx: the posting date,
+       the same day its invoice date is keyed on).
+     - Due Date: baseline + N days, for a plain "N Days" term only; anything that counts from
+       another date (B/L, end of month) is left to SAP. */
+  const vendorTermsCode = (() => {
+    if (!doc || !masters || !map || doc.module === 'SO') return '';
+    const code = String(map.header.vendor?.code ?? '').trim();
+    const row = code ? (masters.vendors || []).find((v) => String(v.VendorCode ?? '').trim() === code) : undefined;
+    return String(row?.PaymentTerms ?? '').trim();
+  })();
+  useEffect(() => {
+    if (!doc || doc.module === 'SO' || !masters) return;
+    if (['POSTED', 'SPLIT', 'PARTIAL', 'POSTING'].includes(String(doc.status))) return;
+    const hh = doc.header as Record<string, any>;
+    const terms = ((masters as Record<string, any>).paymentterms || []) as Array<Record<string, any>>;
+    const norm = (t: unknown) => String(t ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const next: Record<string, any> = {};
+    if (!String(hh.paymentTermsCode ?? '').trim()) {
+      const txt = norm(hh.paymentTerms);
+      const choices = paymentTermOptions(terms);
+      const exactCode = txt ? choices.find(t => norm(t.code) === txt) : undefined;
+      const hits = txt ? choices.filter(t => norm(t.description) === txt) : [];
+      const code = exactCode?.code ?? (hits.length === 1 ? hits[0].code : vendorTermsCode);
+      if (code) next.paymentTermsCode = code;
+    }
+    const vendorCode = String(map?.header.vendor?.code ?? (doc as Record<string, any>).partnerCode ?? '').trim();
+    if (!String(hh.baselineDate ?? '').trim()) {
+      const base = /^2\d/.test(vendorCode) && isInventoryPoDoc(doc)
+        ? String(hh.postingDate ?? '').trim()
+        : String(hh.invoiceDate ?? '').trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(base)) next.baselineDate = base;
+    }
+    const base = String(next.baselineDate ?? hh.baselineDate ?? '').trim();
+    const code = String(next.paymentTermsCode ?? hh.paymentTermsCode ?? '').trim();
+    if (doc.module !== 'AP' && !String(hh.dueDate ?? '').trim() && /^\d{4}-\d{2}-\d{2}$/.test(base) && code) {
+      const text = String(terms.find((t) => String(t.Code ?? '').trim() === code)?.Text ?? '');
+      const m = /^\s*(?:within\s+)?(\d{1,3})\s*days?(?:\s+(?:net|due\s+net))?\s*$/i.exec(text);
+      if (m) {
+        const d = new Date(`${base}T00:00:00Z`);
+        d.setUTCDate(d.getUTCDate() + Number(m[1]));
+        next.dueDate = d.toISOString().slice(0, 10);
+      }
+    }
+    if (!Object.keys(next).length) return;
+    setDoc({ ...doc, header: { ...hh, ...next } });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc?.docId, masters, map?.header.vendor?.code, vendorTermsCode, doc?.header.invoiceDate, doc?.header.postingDate, doc?.header.paymentTerms, doc?.header.paymentTermsCode]);
+
+  /* MGT shipping (AP, 2026-11-16): the Basic Data Text is "GOOD EARTH Inv. INV-0498". A text the
+     screen generated the old way ("FLS,INV.RE2512206") or a cost's own name is replaced; one
+     somebody typed is kept. */
+  useEffect(() => {
+    if (!doc || (doc.module !== 'AP' && doc.module !== 'II') || isInventoryPoDoc(doc)) return;
+    if (['POSTED', 'SPLIT', 'PARTIAL', 'POSTING'].includes(String(doc.status))) return;
+    const hh = doc.header as Record<string, any>;
+    const want = mgtShippingText(hh).slice(0, 25);
+    const cur = String(hh.headerText ?? '').trim();
+    if (!want || cur === want) return;
+    const names = new Set((doc.lines || []).map((l) => String(l.desc ?? '').trim().toUpperCase()).filter(Boolean));
+    if (cur && !/,INV\./i.test(cur) && !names.has(cur.toUpperCase())) return;
+    setDoc({ ...doc, header: { ...hh, headerText: want } });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc?.docId, doc?.header.headerText, doc?.header.goodsSupplier, doc?.header.goodsInvoiceNo]);
+
+  /* Goods keyed against the PO: the G/L row's Item Text and the Basic Data Text were generated
+     while Invoice No. still held the PO ("KCC,INV.2230000565"); the supplier's real invoice
+     (KCCCI260715-012, from the import declaration) came afterwards and the texts kept the PO.
+     A text that is exactly "<abbr>,INV.<this document's PO>" is moved to the invoice number;
+     anything somebody typed is left alone. Shipping bundles are not touched: there Invoice No. is
+     the forwarder's, not the goods supplier's. */
+  useEffect(() => {
+    if (!doc || (doc.module !== 'AP' && doc.module !== 'II') || !isInventoryPoDoc(doc)) return;
+    if (['POSTED', 'SPLIT', 'PARTIAL', 'POSTING'].includes(String(doc.status))) return;
+    const hh = doc.header as Record<string, any>;
+    const inv = String(hh.invoiceNo ?? '').trim();
+    const pos = new Set([hh.poRef, hh.PurchasingOrder].flatMap((v) => String(v ?? '').match(/\d{10}/g) ?? []));
+    if (!inv || pos.size === 0 || pos.has(inv) || /^2[12]30\d{6}$/.test(inv)) return;
+    let changed = false;
+    const fix = (t: unknown, max: number) => {
+      const v = String(t ?? '');
+      const m = /^(.+,INV\.)(\d{10})$/i.exec(v.trim());
+      if (!m || !pos.has(m[2])) return v;
+      changed = true;
+      return (m[1] + inv).slice(0, max);
+    };
+    const header: Record<string, any> = { ...hh };
+    if (hh.headerText) header.headerText = fix(hh.headerText, 25);
+    if (Array.isArray(hh.glItems))
+      header.glItems = (hh.glItems as Array<Record<string, any>>).map((g) =>
+        g.itemText ? { ...g, itemText: fix(g.itemText, 50) } : g);
+    if (changed) setDoc({ ...doc, header });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc?.docId, doc?.header.invoiceNo, doc?.header.glItems, doc?.header.headerText]);
+
+  const grPoNo = doc ? poNumberOf(doc.header as Record<string, any>).split(/[,\s]+/)[0] || '' : '';
+  const grMatDoc = String(doc?.header.refMatDoc ?? '').trim();
+  const grYear = String(doc?.header.refMatDocYear ?? '').trim();
+  const miroGoods = !!doc && usesMiroGoodsPostingDate(doc);
+  const grLocked = ['POSTED', 'SPLIT', 'PARTIAL', 'POSTING'].includes(String(doc?.status));
+  const goodsVendor = String(map?.header.vendor?.code || doc?.partnerCode || doc?.header.vendorCode || '').trim();
+  type GoodsTaxDecision = { code: string; issue: string; taxRows?: Record<string, unknown>[] };
+  const [goodsTaxCheck, setGoodsTaxCheck] = useState<{ key: string; decision: GoodsTaxDecision }>();
+  const goodsTaxInput = doc && miroGoods && !grLocked && goodsVendor ? JSON.stringify({
+    vendorCode: goodsVendor,
+    header: {
+      refDocType: doc.header.refDocType,
+      vendorTaxId: doc.header.vendorTaxId,
+      vatAmount: doc.header.vatAmount,
+      subTotal: doc.header.subTotal,
+      invoiceNo: doc.header.invoiceNo,
+      invoiceDate: doc.header.invoiceDate,
+      vendorName: doc.header.vendorName,
+      vatRate: doc.header.vatRate,
+      taxItems: doc.header.taxItems,
+    },
+    lines: doc.lines.map(({ amount, extCode, extra }) => ({ amount, extCode, extra })),
+  }) : '';
+  const goodsTaxKey = doc?.docId + '|' + goodsTaxInput;
+  const checkedGoodsTax = goodsTaxCheck?.key === goodsTaxKey ? goodsTaxCheck.decision : undefined;
+  const goodsTaxCode = checkedGoodsTax?.code || '';
+  const goodsTaxIssue = !goodsVendor ? 'Match the goods supplier before checking its SAP tax details.'
+    : checkedGoodsTax?.issue ?? 'Checking the supplier country and tax registration in SAP.';
+  useEffect(() => {
+    if (!doc?.docId || !goodsTaxInput) return;
+    let active = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const decision = await apiClient.post<GoodsTaxDecision>(
+          '/api/documents/' + doc.docId + '/goods-tax', JSON.parse(goodsTaxInput));
+        if (active) setGoodsTaxCheck({ key: goodsTaxKey, decision });
+      } catch {
+        if (active) setGoodsTaxCheck({ key: goodsTaxKey, decision: {
+          code: '', issue: 'Could not verify the supplier tax details in SAP. Reload the document to retry.',
+        } });
+      }
+    }, 250);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [doc?.docId, goodsTaxInput, goodsTaxKey]);
+  useEffect(() => {
+    if (!goodsTaxCode) return;
+    setDoc(current => {
+      if (current !== doc || !current) return current;
+      const header = current.header;
+      const glItems = (header.glItems || []).map((row: Record<string, unknown>) => {
+        const vendor = String(row.vendorCode ?? '').trim();
+        const isGoodsSummary = ['C', 'H'].includes(String(row.drCr ?? '').trim().toUpperCase())
+          && String(row.glAccount ?? '').trim() === GL_PO_GOODS
+          && num(row.amount) === num(header.totalAmount) && (!vendor || vendor === goodsVendor);
+        return isGoodsSummary && row.taxCode !== goodsTaxCode ? { ...row, taxCode: goodsTaxCode } : row;
+      });
+      const calculateTax = '';
+      const taxItems = checkedGoodsTax?.taxRows ?? header.taxItems;
+      const sameTaxItems = JSON.stringify(taxItems) === JSON.stringify(header.taxItems);
+      if (header.taxCode === goodsTaxCode && header.calculateTax === calculateTax && sameTaxItems
+        && glItems.every((row: Record<string, unknown>, index: number) => row === header.glItems?.[index])) return current;
+      return { ...current, header: { ...header, taxCode: goodsTaxCode, calculateTax, glItems, taxItems } };
+    });
+  }, [doc, checkedGoodsTax, goodsTaxCode, goodsVendor, setDoc]);
+  const [grRefresh, refreshGr] = useState(0);
+  const [miroGr, setMiroGr] = useState<{ key: string; date?: string; error?: string }>();
+  const grKey = JSON.stringify([doc?.docId, grPoNo, grMatDoc, grYear, grRefresh]);
+  const checkedGr = miroGr?.key === grKey ? miroGr : undefined;
+  const miroGrIssue = !grPoNo ? 'Enter the Purchasing Order in PO Reference.'
+    : !grMatDoc ? 'Select a Goods Receipt (Material Doc.) in PO Reference.'
+    : checkedGr?.error ?? (!checkedGr?.date ? 'Waiting for the Goods Receipt Posting Date from SAP.' : '');
+  const grVendorCode = String(map?.header.vendor?.code ?? doc?.partnerCode ?? '').trim();
+  useEffect(() => {
+    const docId = doc?.docId;
+    if (!docId || !miroGoods || grLocked || !grMatDoc || !/^\d{10}$/.test(grPoNo)) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        type GrRow = { matDoc: string; year: string; postingDate: string; reversed: boolean };
+        const result = await apiClient.get<{ configured: boolean; receipts: GrRow[] }>(
+          `/api/sap/po/${encodeURIComponent(grPoNo)}/goods-receipts?miroGoods=true`);
+        if (cancelled) return;
+        const matches = result.receipts.filter(gr => gr.matDoc === grMatDoc && (!grYear || gr.year === grYear));
+        const gr = matches.length === 1 ? matches[0] : undefined;
+        if (!result.configured || !gr || !gr.year || gr.reversed || !/^\d{4}-\d{2}-\d{2}$/.test(gr.postingDate)) {
+          setMiroGr({ key: grKey, error: gr?.reversed
+            ? `Goods Receipt ${grMatDoc}/${gr.year} has been reversed. Check PO Reference.`
+            : `Could not verify the Posting Date for Goods Receipt ${grMatDoc}. Check the Material Doc. and Fiscal Year in PO Reference.` });
+          return;
+        }
+        setMiroGr({ key: grKey, date: gr.postingDate });
+        setDoc(current => {
+          if (current?.docId !== docId) return current;
+          const header = current.header;
+          const oldDate = String(header.postingDate ?? '').trim();
+          const oldBase = String(header.baselineDate ?? '').trim();
+          const next: DocModel['header'] = { ...header, postingDate: gr.postingDate };
+          if (/^2\d/.test(grVendorCode) && oldDate !== gr.postingDate && oldDate && oldBase === oldDate) {
+            next.baselineDate = gr.postingDate;
+            const day = (s: string) => Date.parse(`${s}T00:00:00Z`);
+            const due = day(String(header.dueDate ?? '').trim());
+            const previous = day(oldDate);
+            if (Number.isFinite(due) && Number.isFinite(previous))
+              next.dueDate = new Date(due + day(gr.postingDate) - previous).toISOString().slice(0, 10);
+          }
+          return { ...current, header: next };
+        });
+      } catch {
+        if (!cancelled) setMiroGr({ key: grKey, error: 'Could not read Goods Receipt from SAP. Use the GR refresh button in PO Reference to retry.' });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [doc?.docId, miroGoods, grLocked, grPoNo, grMatDoc, grYear, grKey, grVendorCode, setDoc]);
+
   if (failed)
     return (
       <div className="card">
@@ -883,6 +1663,20 @@ export default function DocumentPage() {
   if (!doc || !masters) return <div className="card"><div className="empty">Loading…</div></div>;
 
   const h = doc.header;
+  // One shipping bundle for several purchase orders (one FORM SHIPPING EXPENSE per PO): every PO
+  // of the bundle in its posting order, and whether this document is such a bundle.
+  const docPos = docPosOf(h as Record<string, any>);
+  const multiPo = docPos.length > 1 && ['2', '3'].includes(String(h.refDocType ?? '').trim());
+  // Cost rows (not VAT / WHT, non-zero) of a multi-PO bundle, by the PO their FORM names.
+  const multiPoCostRows = multiPo
+    ? (doc.lines || []).map((l, i) => ({ l, i })).filter(({ l }) =>
+        (Number(l.amount) || 0) !== 0
+        && !['VAT', 'WHT', 'DUTY'].includes(String(l.extCode ?? '').trim().toUpperCase())
+        && !/^\s*(VAT|WITHHOLDING)/i.test(String(l.desc ?? '')))
+    : [];
+  const unplacedPoRows = multiPoCostRows.filter(({ l }) => !docPos.includes(poOfLine(l)));
+  const setPoOrder = (order: string[]) =>
+    setDoc((d) => (d ? { ...d, header: { ...d.header, poOrder: order } } : d));
   // For a Sales Order the company context follows the CURRENT view — `isMgt` already tracks the
   // "View as" dev toggle through effectiveMe (AppLayout), so an admin simulating GLC actually
   // maps/posts as GLC (salesOrg 2000), not as their own signed-in company or a stale stored
@@ -892,6 +1686,15 @@ export default function DocumentPage() {
     ? (isMgt ? '1000' : '2000')
     : (h.salesOrg || me?.salesOrganization || (isMgt ? '1000' : '2000'));
   const companyCode = doc.module === 'SO' ? salesOrg : (me?.sapCompanyCode || salesOrg);
+  const invoiceCompanyCode = doc.supplierInvoiceCompanyCode ?? (h.salesOrg || companyCode);
+  const canChooseInvoiceTax = doc.module === 'AP' && String(invoiceCompanyCode).trim() === '1000'
+    && !isInventoryPoDoc(doc) && String(h.refDocType ?? '').trim() === '2';
+  const supplierInvoiceVx = canChooseInvoiceTax && h.supplierInvoiceTaxMode === 'VX';
+  const reviewSupplierInvoice = doc.module === 'AP';
+  const selectedInvoice = selectedInvoiceIndex === null ? undefined : supplierInvoiceReview?.[selectedInvoiceIndex];
+  const invoicePaymentTerms = paymentTermOptions(masters?.paymentterms);
+  const checkingInvoiceReview = reviewSupplierInvoice && postOpen && supplierInvoiceReview === null;
+  const formatInvoiceReviewAmount = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const posted = doc.status === 'POSTED';
   const isSplit = doc.status === 'SPLIT';
   // Some of this document's delivery-date Sales Orders are already in SAP/Zoho: locked like a posted
@@ -996,9 +1799,20 @@ export default function DocumentPage() {
   const confirmNewRow = () => {
     if (!locked) void runMap(false, undefined, { scroll: false });
   };
+  const editShippingPostingDate = !grLocked && doc.module === 'AP' && String(invoiceCompanyCode).trim() === '1000'
+    && String(doc.apDocCategory ?? '').trim().toUpperCase() === 'INVENTORY'
+    && String(h.refDocType ?? '').trim() !== '1';
+  const derivedPostingDate = miroGoods && !grLocked ? checkedGr?.date ?? ''
+    : editShippingPostingDate ? (h.shippingPostingDateOverride || h.invoiceDate || '') : undefined;
   // Uploaded file of a never-posted document is removed after the retention period (FileCleanupWorker).
   const retention = fileRetention(doc, doc.retentionHours);
   const fileExpired = retention.kind === 'expired';
+  // Keyed against a purchase order (goods or planned delivery costs) the document's lines are the PO
+  // items and the delivery costs; only rows AP adds by hand (Prepayment …) go out as G/L Account Items.
+  // The rows the screen seeds from the costs and the Tax tab would never be sent, and showing them
+  // read as if they would (AP, 2026-11-18: "Import Tax 54,492.00" under the Customs Department).
+  const glPoKeyed = doc.module === 'AP' && poNumberOf(h).length > 0;
+  const glShown = (g: Record<string, any>) => !glPoKeyed || g.manual === true || g.manual === 'true';
   const glItems = h.glItems || [];
   const showDetail = doc.module !== 'II' && doc.module !== 'PODP';
   const showGlItems = doc.module === 'AP' || doc.module === 'II';
@@ -1117,8 +1931,15 @@ export default function DocumentPage() {
 
   const doReocr = () =>
     guard(async () => {
-      const d = await reocrDocument(doc.docId, reocrEngine, USER);
-      setDoc(seedHeaderTaxCode(seedGlItems(seedTaxItems(seedWhtItems(d)))));
+      const read = await reocrDocument(doc.docId, reocrEngine, USER);
+      const d = miroGoods && read.provider !== "failed" ? { ...read, header: { ...read.header,
+        refMatDoc: doc.header.refMatDoc || read.header.refMatDoc, refMatDocYear: doc.header.refMatDocYear || read.header.refMatDocYear,
+      } } : read;
+      if (miroGoods && d.provider !== "failed") refreshGr(version => version + 1);
+      const seeded = seedHeaderText(seedDeliveryConditions(seedPoItems(seedRefDocument(seedHeaderTaxCode(seedGlItems(seedTaxItems(seedWhtItems(d))))))));
+      recalBaseline.current = seeded;
+      setRecalculated(null);
+      setDoc(seeded);
       setMap(null);
       manual.current = { header: {}, lines: {} };
       if (d.provider === 'failed')
@@ -1148,32 +1969,325 @@ export default function DocumentPage() {
     });
   const openPayload = () =>
     guard(async () => {
+      if (reviewSupplierInvoice && !(await runMap(true))?.pass) return;
       const r = await getPayload(doc.docId);
       setPayload(r.payload);
     });
 
+  const openPostReview = async () => {
+    setPostError(null);
+    setSupplierInvoiceReview(null);
+    setSelectableInvoices(false);
+    setSelectedInvoiceIndex(null);
+    setPostOpen(true);
+    if (!reviewSupplierInvoice) return;
+    try {
+      const saved = await runMap(true);
+      if (!saved?.pass) throw new Error('บันทึกข้อมูลไม่สำเร็จ กรุณาตรวจผล Data Mapping');
+      const preview = await getPayload(doc.docId);
+      const review = preview.invoiceReview;
+      if (!review?.length) throw new Error('ไม่พบรายการ Supplier Invoice สำหรับตรวจสอบ');
+      setSupplierInvoiceReview(review);
+      setSelectableInvoices(!!preview.selectableInvoices);
+      const pending = review.flatMap((invoice, index) => invoice.sapDocNo ? [] : [index]);
+      if (pending.length === 1) setSelectedInvoiceIndex(pending[0]);
+    } catch (error) {
+      setSupplierInvoiceReview([]);
+      setPostError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const confirmPost = () =>
     guard(async () => {
+      if (selectableInvoices && (!selectedInvoice || selectedInvoice.sapDocNo)) return;
+      const selection = selectableInvoices && selectedInvoice ? {
+        vendor: selectedInvoice.vendor,
+        reference: selectedInvoice.reference,
+        currency: selectedInvoice.currency,
+        amount: selectedInvoice.gross.toFixed(2),
+      } : undefined;
       setPosting(true);
       try {
-        const r = await postToSap(doc.docId, USER);
+        // The post endpoint builds its payload from the DATABASE, not from this screen, and the
+        // only thing that writes the screen back is the mapping call. A PO item or GR item typed
+        // here and sent straight away would never reach SAP — it would post whatever was stored
+        // last. So the current lines are saved first, every time.
+        const saved = await runMap(true);
+        if (reviewSupplierInvoice && !saved?.pass) {
+          setPostError('บันทึกข้อมูลไม่สำเร็จ กรุณาตรวจผล Data Mapping');
+          return;
+        }
+        // Through the send queue: SAP takes one document at a time, oldest first, so two people
+        // pressing Step 3 on the same purchase order no longer collide (ME/006).
+        let toldPosition = -1;
+        setPostError(null);
+        const r = await postToSapQueued(doc.docId, (s) => {
+          if (s.status === 1 && s.position > 0 && s.position !== toldPosition) {
+            toldPosition = s.position;
+            showToast(`รอคิวส่ง SAP — มี ${s.position} เอกสารก่อนหน้า`, 'info');
+          }
+        }, selection);
         setDoc(r.document);
+        // SAP refusing the document comes back as 200 with success = false (the attempt is
+        // logged either way). Showing that as "Created successfully" sent people looking for a
+        // document that was never created — and the stepper stayed on Step 2, because the
+        // status only becomes POSTED when SAP really took it.
+        if (!r.success) {
+          setPostError(r.message || 'SAP did not accept the document (no reason given)');
+          showToast('SAP ไม่รับเอกสาร — ดูรายละเอียดในกล่องด้านล่าง', 'error');
+          return;
+        }
+        setPostError(null);
         setPostOpen(false);
         const sapReference = r.sapDocNo ? ` — SAP document ${r.sapDocNo}` : '';
         showToast(
           `${r.simulated ? 'Simulation completed' : 'Document created in SAP successfully'}${sapReference}`,
           'success',
         );
+        // Only AP supplier invoices with a PO feed the PO/GR reconciliation snapshots. Run it
+        // after SAP accepted the invoice; a reconciliation read failure must never undo or hide
+        // the successful SAP result. The button below lets users retry and backfill older AP docs.
+        // The PO the invoice was actually posted against: the PO Reference tab's Purchasing Order
+        // box wins over the header's PO (a TEST PO standing in for the printed one — 2130000044
+        // for 2130000164), exactly as the backend picks it (AP, 2026-11-16).
+        const poRef = poNumberOf(h);
+        if ((doc.module === 'AP' || doc.module === 'II') && poRef && !r.simulated) {
+          setReconciling(true);
+          void reconcilePurchaseOrder(poRef, doc.docId)
+            .then((recon) => showToast(
+              `PO ${poRef} reconciliation saved: ${recon.goodsRows} goods row(s), ${recon.shippingRows} shipping row(s)`,
+              'success',
+            ))
+            .catch((error: unknown) => showToast(
+              `SAP invoice was created, but PO reconciliation did not finish: ${error instanceof Error ? error.message : String(error)}`,
+              'error',
+            ))
+            .finally(() => setReconciling(false));
+        }
         document.querySelector('.content')?.scrollTo({ top: 0, behavior: 'smooth' }); window.scrollTo({ top: 0, behavior: 'smooth' });
       } finally {
         setPosting(false);
       }
     });
 
+  const reopenDeletedAp = () =>
+    guard(async () => {
+      const sapDocNo = window.prompt(
+        'Enter the SAP invoice number you deleted (for example, 5105600172):',
+        doc.sapDocNo || '',
+      )?.trim();
+      if (!sapDocNo) return;
+      if (!window.confirm(
+        `Confirm that SAP invoice ${sapDocNo} was deleted. Only this supplier invoice will be eligible for retry; other successful invoices will remain protected from duplicate submission.`,
+      )) return;
+
+      const reopened = await reopenDeletedApInvoice(doc.docId, sapDocNo);
+      setDoc(reopened);
+      setPostError(null);
+      showToast(`AP invoice ${sapDocNo} reopened for correction`, 'success');
+    });
+
+  const fillJeTexts = () =>
+    guard(async () => {
+      const r = await fillJournalEntryTexts(doc.docId);
+      const lines = (r.results || []).map((x) => `${x.supplierInvoice}: ${x.ok ? '' : 'NOT DONE — '}${x.message}`);
+      const allOk = (r.results || []).every((x) => x.ok);
+      showToast(
+        `Assignment/Text — ${lines.join(' · ')}${allOk ? ' (SAP applies the change within a few seconds)' : ''}`,
+        allOk ? 'success' : 'error',
+      );
+    });
+
+  const postDeferredJv = () =>
+    guard(async () => {
+      // The JV only moves rows chosen as V1 (a tax invoice / receipt is in the bundle) out of D1.
+      // A row left on D1 is an invoice only: it stays deferred until the receipt comes and is
+      // cleared at month end — so say that here instead of letting SAP-side checks refuse it.
+      const claimNow = ((h.taxItems as Array<Record<string, any>>) || []).filter((t) =>
+        /^V[0-9]$/i.test(String(t.taxCode ?? '').trim()) && !/CUSTOMS|ศุลกากร/i.test(String(t.issuerName ?? ''))
+        && (Number(t.docCurrencyAmt) || 0) !== 0);
+      if (claimNow.length === 0) {
+        showToast('ยังไม่มีภาษีที่ต้องกลับค่า — แถวในแท็บ Tax เป็น D1 (มีแค่ใบแจ้งหนี้) จึงค้างเป็นภาษีซื้อไม่ถึงกำหนดไว้ก่อน '
+          + 'เมื่อได้ใบเสร็จ/ใบกำกับภาษีแล้ว ให้เปลี่ยนแถวนั้นเป็น V1 แล้วค่อยกด JV', 'error');
+        return;
+      }
+      const today = new Date();
+      const iso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+      const postingDate = window.prompt(
+        'Posting date of the deferred VAT transfer (yyyy-mm-dd) — the day the forwarder was paid:',
+        iso,
+      )?.trim();
+      if (!postingDate) return;
+      if (jvPosting) return;
+      if (!window.confirm(`Post the deferred VAT transfer (Dr Input tax V1 / Cr Deferred input tax D1, one journal entry per tax invoice) to SAP on ${postingDate}?`)) return;
+      let r;
+      setJvPosting(true);
+      try {
+      try {
+        r = await postDeferredVatJv(doc.docId, postingDate);
+      } catch (e: any) {
+        // Already posted once: SAP would book the input tax twice, so it asks before going again.
+        // Also when the same tax invoice was reversed from another (re-uploaded) document.
+        if (/already posted|ถูกกลับค่าภาษีไปแล้ว/.test(String(e?.message || ''))
+          && window.confirm(`${e.message}\n\nPost anyway?`)) {
+          r = await postDeferredVatJv(doc.docId, postingDate, true);
+        } else throw e;
+      }
+      const lines = (r.results || []).map((x) => `${x.reference}: ${x.ok ? x.message : 'NOT POSTED — ' + x.message}`);
+      if (r.notSent?.length) lines.push(`Not sent: ${r.notSent.join(', ')}`);
+      showToast(`Deferred VAT JV — ${lines.join(' · ')}`, r.ok ? 'success' : 'error');
+      // Reload so the JV numbers appear in the "Sent to SAP" box for whoever looks next.
+      try { setDoc(await getDocument(doc.docId)); } catch { /* the toast already has them */ }
+      } finally {
+        setJvPosting(false);
+      }
+    });
+
+  const refreshApReconciliation = () =>
+    guard(async () => {
+      const po = poNumberOf(h);   // same PO the invoice was posted against
+      if (!po || !['AP', 'II'].includes(doc.module) || !posted) return;
+      setReconciling(true);
+      try {
+        const result = await reconcilePurchaseOrder(po, doc.docId);
+        const warning = result.warnings?.length ? ` · ${result.warnings.length} SAP warning(s)` : '';
+        showToast(
+          `PO ${po} reconciled: ${result.goodsRows} goods row(s), ${result.shippingRows} shipping row(s) saved${warning}`,
+          'success',
+        );
+      } finally {
+        setReconciling(false);
+      }
+    });
+
+  /* Why the "Confirm send to SAP" button is greyed out. It used to hang off a single
+     SEND_DISABLED flag, so the dialog gave no reason at all; now every condition that would make
+     SAP refuse the document is named here and listed in the dialog, and the button opens by
+     itself once the list is empty. */
+  // Plain function, deliberately NOT a hook: everything below this point in the component runs
+  // after the "Loading…" early return above, so a useMemo here would be a hook that only exists
+  // on some renders — React then throws "Rendered more hooks than during the previous render".
+  const sendBlockersOf = (): string[] => {
+    if (doc.module === 'SO' || isMgt) return [];
+    const out: string[] = [];
+    if (SEND_DISABLED_AP) out.push('ปิดการส่งเข้า SAP ไว้ชั่วคราว (webfront/src/constants/flags.ts → SEND_DISABLED_AP)');
+    // SAP needs a reference on the document; the invoice number is what it wants, and the
+    // bundle's reference number is what the payload falls back to. Both empty = nothing to send.
+    if (!String(h.invoiceNo ?? '').trim() && !String(h.poRef ?? '').trim()) {
+      out.push('ยังไม่มีเลขที่ใบแจ้งหนี้ (Invoice No.) — SAP ใช้เป็น Reference ของเอกสาร');
+    }
+    if (multiPo && unplacedPoRows.length > 0) {
+      out.push(`ชุดนี้มีหลาย PO แต่ ${unplacedPoRows.length} แถวยังไม่ระบุว่าเป็นของ PO ไหน — เลือก PO ของแถวในแท็บ PO Reference`);
+    }
+    if (!String(map?.header.vendor.code ?? '').trim()) {
+      out.push('ยังไม่ได้จับคู่ผู้ขาย (Vendor) ใน Step 2');
+    } else if (!vendorAbbr) {
+      // Same as GLC again (AP, 2026-11-17): the supplier's abbreviation is required.
+      out.push('ผู้ขายยังไม่มีอักษรย่อ — เพิ่มที่การ์ด Vendor / Supplier ใน Step 2 (ใช้ขึ้นต้น Text เช่น KCC,INV.<เลขที่ invoice>)');
+    }
+    // Issuer names go to SAP as the Input tax line's Text and to the input tax report: English
+    // only (AP, 2026-11-11). The read is asked for English and Thai agency names are mapped, so a
+    // Thai name left here is one the read kept — corrected once in Master 8, it stays English.
+    const thaiIssuers = [...new Set(((h.taxItems as Array<Record<string, any>>) || [])
+      .map((t) => String(t.issuerName ?? '').trim())
+      .filter((n) => /[\u0E00-\u0E7F]/.test(n)))];
+    if (thaiIssuers.length) {
+      out.push(`ชื่อผู้ออกใบกำกับต้องเป็นภาษาอังกฤษ: ${thaiIssuers.join(', ')} — แก้ในแท็บ Tax หรือ Master Mapping → 8. Tax Invoice Issuer`);
+    }
+    if (isInventoryPoDoc(doc)) {
+      if (miroGoods && miroGrIssue) out.push(miroGrIssue);
+      if (miroGoods && goodsTaxIssue) out.push(goodsTaxIssue);
+      if (!poNumberOf(h)) {
+        out.push('ยังไม่มีเลขใบสั่งซื้อ — กรอกช่อง Purchasing Order ในแท็บ PO Reference');
+      }
+      // The tax code has to match the kind of supplier, because nothing downstream can tell the
+      // difference once it is posted: a Thai supplier (1xxxxxx) charges VAT and the document
+      // needs V1 with Calculate Tax ticked; an overseas supplier (2xxxxxx) charges none and the
+      // document is VX. The wrong one either invents input VAT or throws away a claim.
+      const vendorCode = String(map?.header.vendor.code ?? '').trim();
+      // Goods only, for the reason above: on a delivery bundle each tax invoice carries its own
+      // code and the cost lines are exempt, so comparing the header against the vendor's rule
+      // would stop a document that is perfectly correct.
+      const want = goodsTaxCode ? { taxCode: goodsTaxCode } : taxDefaultsForVendor(vendorCode);
+      const haveCode = String(h.taxCode ?? '').trim().toUpperCase();
+      const haveCalc = String(h.calculateTax ?? '').trim().toUpperCase() === 'X';
+      // Exception: a 1xxxxxx (Thai-registered) supplier billing imported goods in a foreign
+      // currency with NO VAT on the invoice — e.g. UBE FINE CHEMICALS (ASIA), CIF shipment from
+      // Japan, invoice in USD with VAT 0: the import VAT is paid at Customs, so the invoice itself
+      // is correctly VX. The document's own figures are the evidence, so V1 is not forced there.
+      const docVat = Number(String(h.vatAmount ?? '').replace(/,/g, '')) || 0;
+      const docCurrency = String(h.currency ?? '').trim().toUpperCase();
+      const importNoVat = want?.taxCode === 'V1' && haveCode === 'VX'
+        && docVat === 0 && docCurrency.length > 0 && docCurrency !== 'THB';
+      if (want && haveCode && haveCode !== want.taxCode && !importNoVat) {
+        out.push(
+          `ผู้ขาย ${vendorCode} ควรใช้ภาษี ${want.taxCode}`
+            + `${want.taxCode === 'V1' ? ' (ในประเทศ มี VAT 7%)' : ' (ต่างประเทศ ไม่มี VAT)'}`
+            + ` แต่เอกสารตั้งไว้เป็น ${haveCode}`,
+        );
+      }
+      if (want?.taxCode === 'V1' && haveCode === 'V1' && !haveCalc && goodsTaxCode !== 'V1') {
+        out.push('ซื้อในประเทศ (V1) ต้องติ๊ก Calculate Tax ในแท็บ Basic Data');
+      }
+      // The purchase order belongs to a supplier of its own. Invoicing party 2000236 against
+      // PO 2230000020 (Kimex 2000014) is a different Kimex record, and SAP refuses the document
+      // — better to say so here than after the whole screen is filled in.
+      const poSupplier = String(poSapHead?.supplier ?? '').trim();
+      const invParty = String(map?.header.vendor.code ?? '').trim();
+      if (poSupplier && invParty && poSupplier.replace(/^0+/, '') !== invParty.replace(/^0+/, '')) {
+        out.push(
+          `ผู้ขายในใบสั่งซื้อคือ ${poSupplier}${poSapHead?.supplierName ? ` (${poSapHead.supplierName})` : ''}`
+            + ` แต่เอกสารจับคู่ไว้เป็น ${invParty} — ต้องเป็นรายเดียวกัน`,
+        );
+      }
+      // Only when the grid is the document's own lines: the read-only PO copy (header.poLines on
+      // a delivery document) has nowhere to keep an assignment, and SAP takes the items from the
+      // PO itself there.
+      const ownLines = isInventoryPoDoc(doc) || ((h.poLines as DocLine[] | undefined) || []).length === 0;
+      const assigned = (doc.lines || []).filter(
+        (l) => String((l.extra as Record<string, unknown> | undefined)?.sapPoItem ?? '').trim(),
+      ).length;
+      // MIRO takes a PO item once per document: a second line on the same item comes back as
+      // M8/321 "Document contains same order item more than once". Two invoice lines that really
+      // do bill one PO item have to be merged into one line before the invoice is sent.
+      const seen = new Map<string, number>();
+      (doc.lines || []).forEach((l) => {
+        const it = String((l.extra as Record<string, unknown> | undefined)?.sapPoItem ?? '').trim();
+        if (it) seen.set(it, (seen.get(it) ?? 0) + 1);
+      });
+      const dupes = [...seen.entries()].filter(([, n]) => n > 1).map(([it]) => it);
+      if (dupes.length) {
+        out.push(`รายการใน PO ซ้ำกัน: item ${dupes.join(', ')} — หนึ่ง item ใส่ได้บรรทัดเดียวเท่านั้น`);
+      }
+      // EVERY goods line, not just one: a PO-reference row with an empty item number makes SAP
+      // answer M8/375 "Fill in mandatory field 'ReferenceDocument, -FiscalYear, -Item'" against
+      // row 000001, which points nowhere near the line that is actually missing one.
+      const goods = (doc.lines || []).filter(
+        (l) => !['VAT', 'WHT', 'DUTY'].includes(String(l.extCode || '').toUpperCase())
+          && (Number(l.amount) || 0) !== 0,
+      );
+      const missing = goods.filter(
+        (l) => !String((l.extra as Record<string, unknown> | undefined)?.sapPoItem ?? '').trim(),
+      );
+      if (ownLines && missing.length) {
+        out.push(
+          assigned === 0
+            ? 'ยังไม่ได้ผูกบรรทัดกับรายการใน PO (ทุกบรรทัดเป็น Not assigned) — กด Assign all ในแท็บ PO Reference'
+            : `ยังมี ${missing.length} บรรทัดที่ไม่ได้ผูกกับรายการใน PO — ต้องผูกให้ครบทุกบรรทัด หรือลบบรรทัดที่ไม่มีใน PO ออก`,
+        );
+      }
+    }
+    return out;
+  };
+  const sendBlockers = sendBlockersOf();
+
   const changeCategory = (v: string) =>
     guard(async () => {
       const d = await setDocCategory(doc.docId, v, USER);
-      setDoc(d);
+      // Switching between "Planned delivery costs" and "Goods/service items" must move MIRO's
+      // Reference Document Category with it — it used to keep the old value, so a document moved to
+      // Planned delivery costs still opened its PO Reference tab as goods.
+      setDoc(seedDeliveryConditions(seedRefDocument({ ...d, header: { ...d.header, refDocType: '', refDocument: '' } })));
     });
 
   // ---- quick-add master flows ----
@@ -1239,12 +2353,20 @@ export default function DocumentPage() {
   // Download the Input VAT workbook for this document. The endpoint sits behind the same Bearer
   // auth as everything else, so the file is fetched with the token and handed to the browser as a
   // blob rather than linked to directly (a plain <a href> would come back 401).
-  const downloadExport = (kind: 'input-vat' | 'journal-voucher' | 'sap-import', fileName: string, toast: string) =>
+  const downloadExport = (
+    kind: 'input-vat' | 'journal-voucher' | 'sap-import' | 'journal-entry',
+    fileName: string,
+    toast: string,
+    // Appended to the endpoint as-is (already encoded). Only the SAP import file uses it, to pass
+    // the screen's "Vendor in this document" selection — the export reads the database, so without
+    // it the file came back holding every supplier in the bundle no matter what was selected.
+    query = '',
+  ) =>
     guard(async () => {
       setExporting(true);
       try {
         setExportOpen(false);
-        const url = await fetchBlobUrl(`/api/documents/${doc.docId}/export/${kind}`);
+        const url = await fetchBlobUrl(`/api/documents/${doc.docId}/export/${kind}${query}`);
         // Guard against saving something that is not a workbook. This bit once: the API route was
         // missing from the running build, the SPA fallback answered with index.html under a plain
         // 200, and the browser wrote that HTML to disk as an .xlsx that Excel then refused to
@@ -1277,14 +2399,43 @@ export default function DocumentPage() {
   const exportJournalVoucher = () =>
     downloadExport('journal-voucher', `JournalVoucher_${doc.docId}.xlsx`, 'Journal Voucher file downloaded');
 
+  // The second half of the process: the journal entry that moves this document's VAT out of
+  // deferred input tax once the supplier's tax invoice has arrived. Only offered when the Tax tab
+  // actually holds a deferred row — the API refuses otherwise, and a menu item that always fails
+  // is worse than one that is not there.
+  const exportJournalEntry = () =>
+    downloadExport(
+      'journal-entry',
+      `JournalEntry_${doc.docId}.xlsx`,
+      'Journal entry (deferred VAT reversal) downloaded',
+    );
+
+  // How many tax rows the journal entry would move to V1 (AP, 2026-11-12): the rows chosen as V1
+  // on the Tax tab, which a shipping bundle posts deferred (D1) first. A row chosen as D1 stays
+  // deferred and is not reversed; the Customs Department's import VAT goes straight to V1.
+  const isShippingBundleDoc = !isInventoryPoDoc(doc) && ['2', '3'].includes(String(h.refDocType ?? '').trim());
+  const deferredTaxCount = !isShippingBundleDoc || supplierInvoiceVx ? 0 : ((h.taxItems as Array<Record<string, any>>) || []).filter((t) => {
+    if ((Number(t.docCurrencyAmt) || 0) === 0) return false;
+    const code = String(t.taxCode ?? '').trim().toUpperCase();
+    const issuer = String(t.issuerName ?? '');
+    if (/CUSTOMS|ศุลกากร|กรมศุล/i.test(issuer)) return false;
+    return code.length === 2 && code[0] === 'V' && code !== 'VX';
+  }).length;
+  const hasDeferredTax = deferredTaxCount > 0;
+
   // The file the SAP Fiori app "Import Supplier Invoices" reads. Same content the direct post
   // sends, in the shape that app's Download Template produces, for whoever wants to check it
   // before it goes in.
   const exportSapImport = () =>
     downloadExport(
       'sap-import',
-      `SapImportSupplierInvoice_${doc.docId}.xlsx`,
-      'SAP import file downloaded',
+      vendorFilter
+        ? `SapImportSupplierInvoice_${doc.docId}_${vendorFilter}.xlsx`
+        : `SapImportSupplierInvoice_${doc.docId}.xlsx`,
+      vendorFilter
+        ? `SAP import file for vendor ${vendorFilter} downloaded`
+        : 'SAP import file downloaded',
+      vendorFilter ? `?vendor=${encodeURIComponent(vendorFilter)}` : '',
     );
 
   const useSapVendor = (bp: SapBusinessPartner) =>
@@ -1316,6 +2467,18 @@ export default function DocumentPage() {
       await loadMasters(true);
       setManualHeader('vendor', code);
       showToast(already ? 'Vendor refreshed from SAP and matched' : 'Vendor added from SAP and matched');
+    });
+
+  // The supplier's abbreviation, typed on the Vendor card (Step 2). Saved on the vendor master so
+  // every later document of this supplier has it; the effect above moves the texts over.
+  // Restored for MGT, same as GLC (AP, 2026-11-17).
+  const saveVendorShortName = (code: string, abbr: string) =>
+    guard(async () => {
+      const v = abbr.trim().toUpperCase().slice(0, 20);
+      if (!code || !v) { showToast('กรอกอักษรย่อของผู้ขายก่อน'); return; }
+      await updateMaster('vendors', code, { ShortName: v });
+      await loadMasters(true);
+      showToast(`บันทึกอักษรย่อ ${v} ให้ผู้ขาย ${code} แล้ว`, 'success');
     });
 
   // MGT uses the real Zoho Account Code stored in Customer.ComcompyCodeSAP.
@@ -1815,13 +2978,110 @@ export default function DocumentPage() {
       if (l.extCode === 'WHT' || l.extCode === 'VAT' || l.extCode === 'DUTY') continue;
       const c = String(l.extra?.vendorCode ?? '').trim();
       if (!c) continue;
-      totals.set(c, (totals.get(c) ?? 0) + (Number(l.amount) || 0));
+      totals.set(c, (totals.get(c) ?? 0) + (invoiceNumber(l.amount) ?? 0));
     }
     return [...totals.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? '';
   })();
 
+  const canRecal = doc.module === 'AP' && !locked && !posting && doc.status !== 'POSTING' && !savingRecal && !busy;
+  const recalCurrent = recalculated?.docId === doc.docId && recalculated.header === doc.header && recalculated.lines === doc.lines;
+  const recalVendor = mainVendorCode || String(h.vendorCode || doc.partnerCode || '').trim();
+  const recalTotals = recalCurrent ? invoiceRecalTotals(doc, recalVendor) : null;
+  const recalShippingRows = recalCurrent ? shippingCheckRows(doc) : [];
+
+  const runRecal = () => {
+    if (!canRecal || recalCurrent) return;
+    const previous = recalculated?.docId === doc.docId ? recalculated : recalBaseline.current ?? doc;
+    const result = recalculateInvoice(doc, previous, recalVendor);
+    const error = 'error' in result ? result.error : missingShippingAmount(result.document);
+    if (error) {
+      showToast(error, 'error');
+      return;
+    }
+    if ('document' in result) {
+      setDoc(result.document);
+      setMap(null);
+      setRecalculated(result.document);
+      setRecalVersion(version => version + 1);
+      showToast('Recal complete. Review the totals and DIFF before saving.', 'success');
+    }
+  };
+
+  const saveRecal = async () => {
+    if (!canRecal || !recalCurrent) return;
+    setSavingRecal(true);
+    try {
+      const saved = await guard(() => saveDocumentDraft(doc.docId, doc));
+      if (!saved || activeDocumentId.current !== doc.docId) return;
+      setDoc(current => current?.docId === doc.docId && current.header === doc.header && current.lines === doc.lines ? saved : current);
+      setMap(null);
+      setRecalculated(saved);
+      showToast('Recal changes saved.', 'success');
+    } finally {
+      if (activeDocumentId.current === doc.docId) setSavingRecal(false);
+    }
+  };
+
+  /* What the Send will actually create: ONE SAP supplier invoice per supplier on the bundle.
+     The form carries the agent's, the port authority's and the broker's invoices together, and
+     SAP takes one invoicing party per document — so the confirmation lists them rather than
+     showing the bundle's own total, which belongs to nobody. */
+  const sendBreakdown = (() => {
+    if (doc.module !== 'AP' && doc.module !== 'II') return [];
+    // MGT shipping (AP, 2026-11-16): one SAP document per row of the VENDOR CODE block / supplier
+    // invoice, all VX — the same split the Basic Data tabs and the backend make, costs only.
+    if (!isInventoryPoDoc(doc)) {
+      return screenTabs({
+        lines: doc.lines || [],
+        mainVendor: mainVendorCode,
+        po: poNumberOf(h),
+        invoiceNo: String(h.invoiceNo ?? '').trim(),
+        text: mgtShippingText(h),
+      }).map((t) => ({
+        code: t.vendor,
+        name: t.vendor === mainVendorCode ? String(map?.header.vendor.text ?? '') : '',
+        invoiceNo: t.reference + (t.costs.length ? ` · ${t.costs.join(' + ')}` : ''),
+        lines: t.costs.length,
+        total: Number(t.amount) || 0,
+      }));
+    }
+    const codeOf = (l: DocLine) => String(l.extra?.vendorCode ?? '').trim();
+    const isTax = (l: DocLine) => ['VAT', 'WHT', 'DUTY'].includes(String(l.extCode ?? ''));
+    const main = mainVendorCode;
+    const rows = new Map<string, { cost: number; vat: number; duty: number; wht: number; lines: number; invoiceNo: string }>();
+    const of = (code: string) => {
+      const key = code || main;
+      if (!rows.has(key)) rows.set(key, { cost: 0, vat: 0, duty: 0, wht: 0, lines: 0, invoiceNo: '' });
+      return rows.get(key)!;
+    };
+    for (const l of doc.lines || []) {
+      const amt = Number(l.amount) || 0;
+      const r = of(codeOf(l));
+      if (!isTax(l)) { r.cost += amt; r.lines += 1; continue; }
+      if (l.extCode === 'VAT') r.vat += amt;
+      else if (l.extCode === 'DUTY') r.duty += amt;
+      else r.wht += amt;
+    }
+    // Each supplier's own invoice number comes off its tax row (Tax Invoice No.).
+    for (const t of (h.taxItems as Record<string, any>[] | undefined) || []) {
+      const r = of(String(t.vendorCode ?? '').trim());
+      if (!r.invoiceNo) r.invoiceNo = String(t.taxDocNo ?? '').trim();
+    }
+    return [...rows.entries()]
+      .filter(([, r]) => r.cost !== 0 || r.vat !== 0 || r.duty !== 0)
+      .map(([code, r]) => ({
+        code,
+        name: code === main ? String(map?.header.vendor.text ?? '') : '',
+        invoiceNo: r.invoiceNo || (code === main ? String(h.invoiceNo ?? '') : ''),
+        lines: r.lines,
+        total: r.cost + r.vat + r.duty,
+      }));
+  })();
+
   const vendorTotals = (() => {
     if (!vendorFilter || (doc.module !== 'AP' && doc.module !== 'II')) return null;
+    const recalTotal = recalTotals?.get(vendorFilter);
+    if (recalTotal) return { ...h, ...recalTotal };
     const codeOf = (l: DocLine) => String(l.extra?.vendorCode ?? '').trim();
     const isTax = (l: DocLine) =>
       l.extCode === 'WHT' || l.extCode === 'VAT' || l.extCode === 'DUTY';
@@ -1848,12 +3108,16 @@ export default function DocumentPage() {
     // Customs duty is not billed as an item but it is still paid to this vendor, so it counts
     // towards the net total even though it sits in the Tax tab.
     const dutyAmount = taxSum('DUTY');
+    // Rounded to the satang, because these are added up from the lines and binary floating point
+    // does not add money cleanly: 13,751.73 + 745.62 came out as 14497.349999999999 and the
+    // Amount box on Basic Data showed it exactly like that, digits and all.
+    const money = (v: number) => Math.round((Number(v) || 0) * 100) / 100;
     return {
       ...h,
-      subTotal,
-      vatAmount,
-      whtAmount: taxSum('WHT'),
-      totalAmount: subTotal + vatAmount + dutyAmount,
+      subTotal: money(subTotal),
+      vatAmount: money(vatAmount),
+      whtAmount: money(taxSum('WHT')),
+      totalAmount: money(subTotal + vatAmount + dutyAmount),
     };
   })();
 
@@ -1863,7 +3127,7 @@ export default function DocumentPage() {
         // The numeric inputs are uncontrolled (defaultValue, so typing is not fought by a
         // re-render), which means switching vendors would leave the old figures on screen —
         // remount the grid when the lookup changes.
-        key={vendorFilter || 'all'}
+        key={`${vendorFilter || 'all'}-${recalVersion}`}
         fields={AP_TOTALS_H}
         values={vendorTotals ?? h}
         posted={locked || !!vendorTotals}
@@ -1886,6 +3150,277 @@ export default function DocumentPage() {
   // Exact id: 'paddle_gemini' also contains "gemini" but is an OCR engine, not a chat AI.
   const geminiProviders = allProviders.filter((p) => p.id.toLowerCase() === 'gemini');
   const providers = geminiProviders.length ? geminiProviders : allProviders;
+
+  // The goods the purchase order covers, read from the PO page / the supplier's goods invoice and
+  // kept apart from doc.lines, which are the delivery costs this document invoices.
+  const poGoodsLines = ((h.poLines as DocLine[] | undefined) || []).filter(
+    (l) => (Number(l.amount) || 0) !== 0 || String(l.desc ?? '').trim().length > 0,
+  );
+  /* Which rows the PO Reference grid shows, and whether they can be edited.
+     On a DELIVERY document the goods are not what this invoice bills — they are the PO copy the
+     read kept beside the delivery costs (header.poLines), with nowhere to save an edit, so that
+     grid is read-only. On a PURCHASE ORDER document the goods ARE the document: doc.lines is
+     what gets posted, so the grid must stay editable even when the read also left a poLines
+     copy behind. It did on the KIMEX bundle, which is why every row sat on "Not assigned" with
+     no way to assign it. */
+  // AP, 2026-11-16: on Planned delivery costs the grid shows the COST lines this document bills
+  // (Freight / Local Handling / Insurance with their condition), never the PO's goods.
+  const usePoCopy = !isInventoryPoDoc(doc) && poGoodsLines.length > 0
+    && String(h.refDocType ?? '').trim() !== '2';
+
+  /* The rows the PO Reference grid shows, narrowed to the supplier picked in "Vendor in this
+     document". A shipping bundle carries several suppliers on one form and becomes one SAP
+     invoice per supplier, so a grid showing all of them contradicts the Totals card right above
+     it — vendor 4000002 reading "1 item · 200" while the grid listed fourteen rows adding up to
+     183,318.95.
+
+     `at` carries each shown row back to its position in the real line list: every edit on this
+     grid (tax code, PO item, GR item, condition, delete) is by index, and a filtered list
+     renumbers them. Without it, editing the first row of 4000002's grid would write to whatever
+     line happens to be first in the document.
+
+     A filter that matches nothing falls back to the whole list rather than showing an empty grid:
+     that is a document whose rows were never tagged with a supplier, not a document with no rows. */
+  const poGridLines = (() => {
+    const rows: DocLine[] = usePoCopy ? poGoodsLines : (doc.lines || []);
+    // On a delivery-cost document the VAT / WHT / duty rows belong on the Tax and Withholding Tax
+    // tabs — they are never sent as PO lines — so the grid shows the cost lines only.
+    const costsOnly = !usePoCopy && String(h.refDocType ?? '').trim() === '2';
+    const keep = (l: DocLine) => !costsOnly
+      || !(['VAT', 'WHT'].includes(String(l.extCode ?? '').trim().toUpperCase())
+        || /^\s*(VAT|WITHHOLDING)/i.test(String(l.desc ?? '')));
+    const kept = rows.map((l, i) => ({ l, i }))
+      .filter((x) => keep(x.l))
+      // Multi-PO bundle with one PO chip picked: that PO's rows only.
+      .filter((x) => !selectedPo || !multiPo || poOfLine(x.l) === selectedPo);
+    const all = { items: kept.map((x) => x.l), at: kept.map((x) => x.i) };
+    if (!vendorFilter) return all;
+    const items: DocLine[] = [];
+    const at: number[] = [];
+    kept.forEach(({ l, i }) => {
+      const code = String((l.extra as Record<string, unknown> | undefined)?.vendorCode ?? '').trim();
+      if ((code || mainVendorCode) === vendorFilter) { items.push(l); at.push(i); }
+    });
+    return items.length > 0 ? { items, at } : all;
+  })();
+
+  /* MIRO's "Assign all": read the purchase order from SAP and tie each invoice line to the PO item
+     it bills. Matched the way the backend matches when it posts — the lot/article code the read
+     found (CSN084379) against the PO item's material and short text, then the first words of the
+     description — so what the screen shows is what SAP will be sent. A line that matches nothing
+     is left unassigned rather than given a guessed number. */
+  /* Writes a matched set onto the lines. Shared by "Assign all" (items read from SAP) and by the
+     pasted purchase-order table, so both routes assign by exactly the same rule — only the source
+     of the items differs. A matched number is NOT marked auto: it was decided against the real PO,
+     not guessed from the line's position. */
+  /* The Basic Data Text follows the Reference while nobody has written their own.
+
+     Both say the same thing — "KIMEX,INV.2230000031" against Reference 2230000031 — and the Text
+     was filled in once, when the document was first opened. Change the Reference afterwards and
+     the two drift apart: this document went to SAP with Reference 2230000031 and Text
+     "KIMEX,INV.2230000581", the number the shipping form carried before the purchase order was
+     corrected. So the Text is rebuilt whenever the Reference changes, but ONLY while it still
+     holds exactly what was generated from the old Reference — a text somebody typed is theirs. */
+  const editHeaderSynced = (k: string, v: string) => {
+    if (editShippingPostingDate && (k === 'postingDate' || k === 'invoiceDate')) {
+      setDoc(current => {
+        if (!current) return current;
+        const header = { ...current.header, [k]: v };
+        if (k === 'postingDate') header.shippingPostingDateOverride = v;
+        header.postingDate = header.shippingPostingDateOverride || header.invoiceDate || '';
+        return { ...current, header };
+      });
+      return;
+    }
+    editHeader(k, v);
+    // The header's PO Reference and the PO Reference tab's Purchasing Order are one number: change
+    // either and the other follows (AP, 2026-11-18). A multi-PO bundle's list ("2230000511,
+    // 2230000604") is left alone — the tab box holds a single PO.
+    if (k === 'poRef' || k === 'PurchasingOrder') {
+      const other = k === 'poRef' ? 'PurchasingOrder' : 'poRef';
+      const pos = (s: unknown) => String(s ?? '').match(/\d{10}/g) ?? [];
+      if (pos(v).length <= 1 && pos(h[other]).length <= 1 && String(h[other] ?? '').trim() !== v.trim())
+        editHeader(other, v.trim());
+      return;
+    }
+    if (k !== 'invoiceNo') return;
+    const current = String(h.headerText ?? '').trim();
+    if (current.length > 0 && current !== itemTextFor(h).slice(0, 25)) return;
+    const next = itemTextFor({ ...h, invoiceNo: v }).slice(0, 25);
+    if (next && next !== current) editHeader('headerText', next);
+  };
+
+  const applyPoItems = (items: SapPurchaseOrderItem[]): number => {
+    const hits = matchLinesToPoItems(doc.lines || [], items);
+    hits.forEach((hit, i) => {
+      editLineExtra(i, 'sapPoItem', hit.item);
+      editLineExtra(i, 'sapPoItemAuto', '');
+      // The goods receipt's own numbering, re-guessed from the item we just settled. A receipt
+      // taken for the whole purchase order at once numbers its lines in PO item order, so PO item
+      // 120 is line 12, not line 1 — which is what the position-based guess sent, and what SAP
+      // refused as "Goods receipt item <doc> <year> 0001 is invalid". Still a guess (a partial or
+      // a second receipt numbers from 1 again), so it keeps the auto mark and only ever replaces
+      // another guess, never a number somebody checked.
+      const extra = (doc.lines?.[i]?.extra ?? {}) as Record<string, unknown>;
+      const guessed = String(extra.sapGrItemAuto ?? '').trim().length > 0
+        || String(extra.sapGrItem ?? '').trim().length === 0;
+      const n = Number(hit.item);
+      if (guessed && Number.isFinite(n) && n > 0 && n % 10 === 0) {
+        editLineExtra(i, 'sapGrItem', String(n / 10));
+        editLineExtra(i, 'sapGrItemAuto', '1');
+      }
+    });
+    return hits.size;
+  };
+
+  // A multi-PO bundle reads the picked PO, or every PO in turn on "All"; each read only touches
+  // the rows of its own PO, so one PO's conditions never land on another's charges.
+  const assignFromPo = () =>
+    guard(async () => {
+      const targets = multiPo ? (selectedPo ? [selectedPo] : docPos) : [poNumberOf(h)];
+      for (const po of targets) await readPoFor(po, multiPo ? po : '');
+    });
+  const readPoFor = async (po: string, linePo: string) => {
+    {
+      if (!po) throw new Error('Enter the purchase order number first');
+      setPoAssigning(true);
+      try {
+        // The gateway refuses this service in the test tenant (403, "no start authorization for
+        // API_PURCHASEORDER_PROCESS_SRV" — communication scenario SAP_COM_0053 is not open), and
+        // it will go on refusing it until Basis opens it. The raw message says nothing about what
+        // to do instead, and there IS something to do instead, so it says so.
+        const useThePasteButton =
+          ' — กด “วางตาราง PO” แล้ว copy ตาราง Item จากหน้า PO ใน Fiori มาวางแทนได้เลย ได้ผลเหมือนกัน';
+        let r;
+        try {
+          r = await getSapPurchaseOrder(po);
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          throw new Error(
+            /\b403\b|authorization/i.test(msg)
+              ? `SAP ยังไม่เปิดสิทธิ์อ่านใบสั่งซื้อให้ (API_PURCHASEORDER_PROCESS_SRV 403)${useThePasteButton}`
+              : msg + useThePasteButton,
+          );
+        }
+        if (!r.configured) {
+          throw new Error(
+            'ยังไม่ได้ตั้งค่าการอ่านใบสั่งซื้อจาก SAP (Sap:PurchaseOrder:BaseUrl)'
+              + useThePasteButton,
+          );
+        }
+        setPoSapItems(r.items);
+        setPoSapHead(r.head ?? null);
+        // The rate the purchase order was priced at, shown in the Exchange Rate box. It is NOT
+        // sent with the invoice — SAP inherits it from the PO by itself, and sending our own
+        // would overrule it — but seeing it beside the figures is how a wrong one gets noticed:
+        // the document SAP proposed on 26.10 used 32.75880 from its own table while the goods
+        // were received at 33.50860, and nothing on screen said so. Only fills an empty box.
+        const poRate = Number(r.exchangeRate) || 0;
+        if (poRate > 0 && !String(h.exchangeRate ?? '').trim()) {
+          editHeader('exchangeRate', String(poRate));
+        }
+        // The purchase order's own currency. SAP locks an invoice that names a PO to it, so the
+        // export restates every figure in it before writing the file — the shipping agent bills
+        // in baht against a PO kept in dollars, and converting box by box on screen is how
+        // 13,819.73 ends up labelled USD. Stored even when it matches the document's own
+        // currency: that is what tells the export there is nothing to convert.
+        const poCurrency = r.items.map((i) => i.currency).find((c) => c && c.trim()) ?? '';
+        if (poCurrency && poCurrency !== String(h.poCurrency ?? '').trim()) {
+          editHeader('poCurrency', poCurrency);
+        }
+        // The condition each cost line settles, for a delivery-cost invoice. Matched on the
+        // amount as the PO states it: ZLH1 was entered as 13,751.73 THB and the shipping form
+        // bills exactly that, so the two meet without anyone reading the purchase order. Only a
+        // unique hit counts, and only a line with no condition chosen yet is touched.
+        if (['2', '3'].includes(String(h.refDocType ?? '').trim())) {
+          const conds = r.items.flatMap((i) => i.conditions ?? []);
+          const onPo = new Set(conds.map((x) => x.conditionType.trim().toUpperCase()));
+          // The delivery-cost conditions the PO really holds. A forwarder's bill is usually ONE
+          // ZLH1 entered as a lump sum (17,838 for DO + storage + trucking + …), so no single line
+          // ever equals it and the amount match below cannot place them; when the PO holds exactly
+          // one such condition, that is the one every unplaced cost line settles.
+          const knownTypes = new Set(['ZFRE', 'ZLH1', 'ZED1', 'ZFE2', 'ZINS', 'ZIM1', 'ZOVS', 'ZOTH']);
+          const costTypes = [...onPo].filter((c) => knownTypes.has(c));
+          const onlyType = costTypes.length === 1 ? costTypes[0] : '';
+          (doc.lines || []).forEach((l, i) => {
+            if (linePo && poOfLine(l) !== linePo) return;
+            const extra = (l.extra ?? {}) as Record<string, unknown>;
+            const current = String(extra.deliveryCondType ?? '').trim().toUpperCase();
+            // A condition the person chose stays. One filled from the document stays too when the
+            // PO really holds it -- or when SAP returned no conditions at all, which says nothing
+            // about the PO (it used to wipe every line's ZLH1 and leave the column on "— Select —").
+            // Otherwise it is re-matched below.
+            if (current && (extra.deliveryCondAuto !== '1' || onPo.has(current) || onPo.size === 0)) return;
+            if (['VAT', 'WHT'].includes(String(l.extCode ?? '').trim().toUpperCase())) return;
+            const amount = Number(l.amount) || 0;
+            if (amount === 0) return;
+            const hits = [...new Set(
+              conds
+                .filter((x) => Math.abs(x.rateValue - amount) <= 0.01
+                  || Math.abs(x.amount - amount) <= 0.01)
+                .map((x) => x.conditionType),
+            )];
+            const next = hits.length === 1 ? hits[0] : onlyType;
+            if (next) {
+              editLineExtra(i, 'deliveryCondType', next);
+              editLineExtra(i, 'deliveryCondAuto', '1');
+            } else if (current) {
+              editLineExtra(i, 'deliveryCondType', '');
+            }
+          });
+        }
+        // On a delivery-cost document the point of the button is the purchase order itself —
+        // its currency, its rate, its conditions — not matching lines to items. Those were read
+        // above; nothing else is assigned.
+        if (String(h.refDocType ?? '').trim() === '2') {
+          showToast(
+            poRate > 0
+              ? `อ่านใบสั่งซื้อ ${po} แล้ว — สกุล ${poCurrency || '-'} อัตรา ${poRate}`
+              : `อ่านใบสั่งซื้อ ${po} แล้ว (${r.count} รายการ)`,
+          );
+          return;
+        }
+        const matched = applyPoItems(r.items);
+        showToast(
+          matched === 0
+            ? `Purchase order ${po} has ${r.count} item(s) but none matched these lines — assign by hand`
+            : `Assigned ${matched} line(s) to purchase order ${po}`,
+        );
+      } finally {
+        setPoAssigning(false);
+      }
+    }
+  };
+
+  /* Fills every unassigned line with the item number SAP would use if the purchase order numbers
+     its items 10, 20, 30 ... with no gaps — the same arithmetic the Invoice Item column already
+     shows, because both are "position x 10".
+
+     This is a GUESS, not a read. PO 2230000022 happens to run 10..110 straight through, but
+     2230000020 runs 10, 40, 50, 60: items deleted while the PO was being written leave holes, and
+     on a PO like that every number this fills in is wrong. SAP answers a wrong number with
+     "M8/036 PO item 00001 does not exist", which names neither the line nor the reason.
+
+     So it is a button the person presses, never something that happens on load: filling saved
+     fields by itself would make invented numbers indistinguishable from checked ones. Once
+     SAP_COM_0053 is open, "Assign all" reads the real items and this stops being needed. */
+  const autoNumberPoItems = () =>
+    guard(async () => {
+      (doc.lines || []).forEach((l, i) => {
+        if (!String((l.extra as Record<string, unknown> | undefined)?.sapPoItem ?? '').trim()) {
+          editLineExtra(i, 'sapPoItem', String((i + 1) * 10));
+        }
+      });
+    });
+
+  const unassignAllPo = () =>
+    guard(async () => {
+      (doc.lines || []).forEach((l, i) => {
+        if (String((l.extra as Record<string, unknown> | undefined)?.sapPoItem ?? '').trim()) {
+          editLineExtra(i, 'sapPoItem', '');
+        }
+      });
+    });
 
   // Shared props for the item tables (used standalone for SO/II and inside the AP item tabs).
   const detailProps = {
@@ -1932,18 +3467,56 @@ export default function DocumentPage() {
   // The G/L table follows the same filter. Without it, picking a supplier narrowed the Tax tab but
   // left every tax row in the G/L table — a GLC bundle showed the Customs Department's duty and VAT
   // under the shipping agent, and the exported file posted them there too.
-  const glRows = forVendor<Record<string, any>>(glItems);
+  // Which SAP document a G/L row goes on (Prepayment etc.): one per supplier on this bundle.
+  const glMainVendor = String((doc as Record<string, any>).partnerCode ?? h.vendorCode ?? '').trim();
+  const glVendorOptions: Array<[string, string]> = [];
+  for (const t of screenTabs({ lines: doc.lines || [], mainVendor: glMainVendor, po: '', invoiceNo: '', text: '' })) {
+    const hit = glVendorOptions.find(([c]) => c === t.vendor);
+    const what = t.costs.join(' + ');
+    if (hit) hit[1] = `${hit[1]} + ${what}`;
+    else if (t.vendor) glVendorOptions.push([t.vendor, `${t.vendor} · ${what}`]);
+  }
+  // With several SAP documents (one per supplier) the table shows the rows of the tab that is open
+  // under Basic Data, and a new row goes on that document (AP, 2026-11-18). The "Vendor in this
+  // document" filter still wins when it is set.
+  const glVendor = vendorFilter || (glVendorOptions.length > 1 ? glTabVendor : '');
+  const glRows = (() => {
+    const at: number[] = [];
+    (glItems as Array<Record<string, any>>).forEach((r, i) => {
+      if (!glShown(r)) return;
+      if (!glVendor) { at.push(i); return; }
+      // An untagged row is the main supplier's — the first document when the matched code (a TEST
+      // stand-in like 4000023) is not one the tabs show.
+      const home = glVendorOptions.some(([c]) => c === glMainVendor) ? glMainVendor : glVendorOptions[0]?.[0] ?? glMainVendor;
+      if ((String(r.vendorCode ?? '').trim() || home) === glVendor) at.push(i);
+    });
+    return { items: at.map((i) => glItems[i] as Record<string, any>), at };
+  })();
   const glProps = {
+    vendorOptions: glVendor ? [] : glVendorOptions,
+    title: glVendor && glVendorOptions.length > 1
+      ? `G/L Account Items — ${glVendorOptions.find(([c]) => c === glVendor)?.[1] ?? glVendor}`
+      : undefined,
+    mainVendor: glVendorOptions.some(([c]) => c === glMainVendor) ? glMainVendor : glVendorOptions[0]?.[0] ?? glMainVendor,
     module: doc.module,
     items: glRows.items,
     posted: locked,
+    lockInputTaxCode: !locked && doc.module === 'AP' && String(invoiceCompanyCode).trim() === '1000',
     onEdit: (i: number, k: string, v: string) => editGlItem(glRows.at[i], k, v),
-    onAdd: addGlItem,
+    // New rows belong to the supplier tab that is open, with the PO as Assignment (PRD 5100000710).
+    onAdd: (preset?: Record<string, any>) =>
+      addGlItem({
+        taxCode: 'VX',
+        assignment: String(h.poRef ?? '').trim(),
+        ...(glVendor ? { vendorCode: glVendor } : {}),
+        ...(preset || {}),
+      }),
     onDelete: (i: number) => delGlItem(glRows.at[i]),
   };
   const taxProps = {
     items: taxRows.items,
     posted: locked,
+    autoTaxRate: doc.module === 'AP',
     onEdit: (i: number, k: string, v: string) => editTaxItem(taxRows.at[i], k, v),
     onAdd: addTaxItem,
     onDelete: (i: number) => delTaxItem(taxRows.at[i]),
@@ -1959,6 +3532,44 @@ export default function DocumentPage() {
   return (
     <>
       <Steps current={posted ? 3 : 2} isMgt={isMgt} />
+
+      {!!doc.sapInvoices?.length && (
+        <section className="card" aria-label="เอกสารที่สร้างใน SAP">
+          <div className="card-b">
+            <h3>เอกสารที่สร้างใน SAP</h3>
+            <div className="tw">
+              <table style={{ minWidth: 'auto' }}>
+                <thead>
+                  <tr>
+                    <th>เลข Supplier Invoice</th>
+                    <th>ประเภท</th>
+                    <th>Vendor</th>
+                    <th>Reference</th>
+                    <th>ยอดเงิน</th>
+                    <th>ผลตอนส่ง</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {doc.sapInvoices.map(invoice => {
+                    const labels = invoice.conditions.map(code => SAP_DELIVERY_COST_LABELS[code.toUpperCase()] ?? code);
+                    if (invoice.hasGoodsItems) labels.push('Goods');
+                    return (
+                      <tr key={invoice.sapDocNo}>
+                        <td><b>{invoice.sapDocNo}</b></td>
+                        <td>{labels.length ? labels.join(' + ') : '—'}</td>
+                        <td>{invoice.vendor || '—'}</td>
+                        <td>{invoice.reference || '—'}</td>
+                        <td>{invoice.amount ? fmtAmt(invoice.amount) + ' ' + invoice.currency : '—'}</td>
+                        <td>{invoice.parked ? 'สร้าง Draft (Parked)' : 'สร้างเอกสารสำเร็จ'}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Map result panel */}
       {map &&
@@ -2007,18 +3618,75 @@ export default function DocumentPage() {
         (() => {
           const toZoho =
             doc.module === 'SO' && (doc.companyCode ? String(doc.companyCode).toUpperCase() === 'MGT' : isMgt);
+          const sapDocumentNumbers =
+            (doc.module === 'AP' || doc.module === 'II') && doc.sapDocNos?.length
+              ? doc.sapDocNos.join(', ')
+              : doc.sapDocNo;
           return (
             <div className="result ok">
               <h3>
                 <i className="fa-solid fa-check" /> {toZoho ? 'Sent to Zoho CRM successfully' : 'Sent to SAP S/4HANA successfully'}
               </h3>
               <div>
-                {toZoho ? 'Zoho Sales Order' : 'SAP Document'}: <code>{doc.sapDocNo}</code> | {moduleLabel(doc.module)} |{' '}
+                {toZoho ? 'Zoho Sales Order' : 'SAP Document'}: <code>{sapDocumentNumbers}</code> | {moduleLabel(doc.module)} |{' '}
                 {dt(doc.postedAt)}
               </div>
+              {(doc.module === 'AP' || doc.module === 'II') && (doc.deferredJvs?.length ?? 0) > 0 && (
+                <div style={{ marginTop: 8 }}>
+                  Deferred VAT JV:{' '}
+                  {doc.deferredJvs!.map((j, k) => (
+                    <span key={k} style={{ marginRight: 12, whiteSpace: 'nowrap' }}>
+                      <code>{j.journalEntry}</code>
+                      {j.reference && <span className="hint"> ({j.reference})</span>}
+                    </span>
+                  ))}
+                  <span className="hint">
+                    {' '}| {dt(doc.deferredJvs![doc.deferredJvs!.length - 1].postedAt)}
+                    {doc.deferredJvs![doc.deferredJvs!.length - 1].postedBy ? ` · ${doc.deferredJvs![doc.deferredJvs!.length - 1].postedBy}` : ''}
+                  </span>
+                </div>
+              )}
+              {(doc.module === 'AP' || doc.module === 'II') && (
+                <div className="row" style={{ marginTop: 12 }}>
+                  <button className="btn" onClick={reopenDeletedAp}>
+                    Reopen after deleting an SAP invoice
+                  </button>
+                  <span className="hint">
+                    Use only after deleting that parked invoice in SAP. Other supplier invoices stay protected.
+                  </span>
+                </div>
+              )}
+              {(doc.module === 'AP' || doc.module === 'II') && (
+                <div className="row" style={{ marginTop: 8 }}>
+                  <button className="btn" onClick={fillJeTexts}>
+                    <i className="fa-solid fa-pen-to-square" /> Fill Assignment/Text in SAP
+                  </button>
+                  <button className="btn" onClick={postDeferredJv} disabled={jvPosting || supplierInvoiceVx}>
+                    <i className="fa-solid fa-file-invoice" /> {jvPosting ? 'Sending JV…' : 'Post Deferred VAT JV to SAP'}
+                  </button>
+                  {supplierInvoiceVx && <span className="hint">Supplier Invoice ใช้ VX กรุณาตรวจบัญชีคู่รายการก่อนทำ JV ภาษีซื้อ</span>}
+                  <span className="hint">
+                    Fills the empty Assignment and Text on the posted journal entry (Local Hand&amp;Fr, Fee,
+                    Purchase Variance) — only empty fields are changed.
+                  </span>
+                </div>
+              )}
             </div>
           );
         })()
+      )}
+
+      {partial && (doc.module === 'AP' || doc.module === 'II') && (
+        <div className="result warn">
+          <h3><i className="fa-solid fa-circle-exclamation" /> Some supplier invoices were sent to SAP</h3>
+          <div>After deleting a parked invoice in SAP, reopen only that invoice here to correct and retry it.</div>
+          <div className="row" style={{ marginTop: 12 }}>
+            <button className="btn" onClick={reopenDeletedAp}>
+              Reopen after deleting an SAP invoice
+            </button>
+            <span className="hint">Other successful supplier invoices remain protected from duplicate submission.</span>
+          </div>
+        </div>
       )}
 
       {fileExpired && (
@@ -2132,17 +3800,23 @@ export default function DocumentPage() {
               providers={allProviders}
               value={reocrEngine}
               onChange={setReocrEngine}
-              choices={READ_ENGINE_IDS}
+              choices={doc.module === 'AP' || doc.module === 'II' ? AP_READ_ENGINE_IDS : READ_ENGINE_IDS}
             />
           )}
           <button
             className="btn sm primary"
             onClick={doReocr}
-            disabled={posted || isSplit || !!doc.sourceDocId || fileExpired}
+            disabled={posted || isSplit || !!doc.sourceDocId || fileExpired || savingRecal}
             title={fileExpired ? 'The original file was removed after the retention period' : undefined}
           >
             <i className="fa-solid fa-arrow-rotate-right" /> Re-read Document
           </button>
+          {doc.module === 'AP' && (
+            <button className="btn sm ghost" onClick={runRecal} disabled={!canRecal}
+              title="Calculate from the current entries">
+              <i className="fa-solid fa-calculator" /> Recal
+            </button>
+          )}
           <button className="btn sm ghost" onClick={openRaw}>
             <i className="fa-solid fa-file-lines" /> Extracted Text
           </button>
@@ -2174,6 +3848,12 @@ export default function DocumentPage() {
                   <button role="menuitem" onClick={exportSapImport} disabled={exporting}>
                     <i className="fa-solid fa-file-excel" /> SAP Import
                   </button>
+                  {hasDeferredTax && (
+                    <button role="menuitem" onClick={exportJournalEntry} disabled={exporting}>
+                      <i className="fa-solid fa-file-excel" /> Journal Entry (Deferred VAT ·{' '}
+                      {deferredTaxCount} {deferredTaxCount === 1 ? 'row' : 'rows'})
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -2204,11 +3884,7 @@ export default function DocumentPage() {
                 onChange={(e) => changeCategory(e.target.value)}
               >
                 <option value="">— Select Document Type —</option>
-                {(apDocCategories ?? []).map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.label}
-                  </option>
-                ))}
+                <CategoryOptions items={apDocCategories ?? []} />
               </select>
             </div>
           )}
@@ -2234,7 +3910,8 @@ export default function DocumentPage() {
           {doc.module !== 'II' && (
             <>
               <p className="sec-title">HEADER — Header Information</p>
-              <FieldGrid fields={headerDefFor(doc.module)} values={h} posted={locked} onEdit={editHeader} />
+              <FieldGrid fields={headerDefFor(doc.module)} values={derivedPostingDate !== undefined ? { ...h, postingDate: derivedPostingDate } : h}
+                posted={locked} readOnlyField={miroGoods ? 'postingDate' : undefined} onEdit={editHeaderSynced} />
             </>
           )}
         </div>
@@ -2278,6 +3955,8 @@ export default function DocumentPage() {
           onSetLineSalesEmployee={setLineSalesEmployee}
           onUseSapCustomer={useSapCustomer}
           onUseSapVendor={useSapVendor}
+          vendorShortName={vendorAbbr}
+          onSaveVendorShortName={saveVendorShortName}
           onUseZohoAccount={useZohoCustomer}
           onUseSapShipTo={useSapShipTo}
           isMgt={isMgt}
@@ -2318,6 +3997,49 @@ export default function DocumentPage() {
         </div>
       )}
 
+      {/* Shipping cost check: FORM SHIPPING EXPENSE vs the invoices / receipts behind it, per COSTS
+          heading (Local / Insurance / Fee / Overseas). A heading that does not agree shows its DIFF
+          in red. Shown only when the bundle has form lines or supporting documents. */}
+      {doc.module === 'AP' && !locked && recalculated?.docId === doc.docId && (
+        <div className="card" id="recal-preview">
+          <div className="card-h"><h2>Recal Preview</h2></div>
+          <div className="card-b">
+            {recalTotals ? (
+              <>
+                <div className="tw">
+                  <table>
+                    <thead><tr><th>Vendor</th><th>Amount before Tax</th><th>VAT</th><th>WHT</th><th>Total Amount</th></tr></thead>
+                    <tbody>
+                      {[...recalTotals].map(([vendor, total]) => (
+                        <tr key={vendor}>
+                          <td>{vendor || '—'}</td><td>{fmt(total.subTotal)}</td><td>{fmt(total.vatAmount)}</td>
+                          <td>{fmt(total.whtAmount)}</td><td>{fmt(total.totalAmount)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {recalShippingRows.length > 0 && (
+                  <p className="hint">
+                    Shipping Check DIFF (Form − Documents){' · '}
+                    {recalShippingRows.map(row => `${row.type}: ${row.docCount ? fmt(row.diff) : 'Supporting documents missing'}`).join(' · ')}
+                  </p>
+                )}
+                <button className="btn primary" onClick={saveRecal} disabled={!canRecal}>{savingRecal ? 'Saving…' : 'Save'}</button>
+              </>
+            ) : <p role="status">The form changed. Click Recal to refresh the totals before saving.</p>}
+          </div>
+        </div>
+      )}
+      {(doc.module === 'AP' || doc.module === 'II') && (
+        <ShippingCheck
+          doc={doc}
+          posted={locked}
+          // header values are plain JSON; editHeader is typed for strings only
+          onDocsChange={(docs) => editHeader('sourceDocs', docs as unknown as string)}
+        />
+      )}
+
       {/* MIRO trade groups (AP) */}
       {doc.module === 'AP' && (
         <div className="card">
@@ -2336,13 +4058,395 @@ export default function DocumentPage() {
             // uncontrolled (see the Totals card).
             key={vendorFilter || 'all'}
             groups={AP_TRADE_GROUPS}
-            values={vendorTotals ?? h}
-            posted={posted}
-            onEdit={editHeader}
+            values={derivedPostingDate !== undefined ? { ...(vendorTotals ?? h), postingDate: derivedPostingDate } : vendorTotals ?? h}
+            posted={locked}
+            readOnlyField={miroGoods ? 'postingDate' : undefined}
+            onEdit={editHeaderSynced}
+            beforeFields={{
+              Payment: <SupplierInvoicePayment
+                key={doc.docId}
+                docId={doc.docId}
+                terms={invoicePaymentTerms}
+                code={String(h.paymentTermsCode ?? '').trim().toUpperCase()}
+                description={String(h.paymentTerms ?? '')}
+                baseline={String(h.baselineDate ?? '')}
+                purchaseOrder={selectedPo || poNumberOf(h)}
+                locked={locked}
+                sent={posted || partial}
+                onTerm={term => {
+                  editHeader('paymentTermsCode', term.code);
+                  editHeader('paymentTerms', term.description);
+                }}
+                onBaseline={date => editHeader('baselineDate', date)}
+              />,
+            }}
             extras={{
-              'PO Reference': <DetailTable {...detailProps} bare />,
-              Tax: <TaxDataTable {...taxProps} bare />,
-              'Withholding Tax': <WhtTable {...whtProps} bare />,
+              // What the figures on this tab come to in the company's own books. The invoice is
+              // in the supplier's currency — PROMPT bills in THB against a purchase order kept in
+              // USD — so the rate is the only thing that says whether 13,751.73 is a few hundred
+              // dollars or half a million baht. Shown rather than left to be discovered in SAP.
+              'Basic Data': (
+                <>
+                  {miroGoods && !grLocked && miroGrIssue && <p className="hint">{miroGrIssue}</p>}
+                  {miroGoods && !grLocked && goodsTaxIssue && <p className="hint">{goodsTaxIssue}</p>}
+                  {/* What SAP will carry (AP, 2026-11-16): Reference, the Assignment of the vendor
+                      line and of the cost / GR-IR lines, and the Text — shown so they can be checked
+                      before sending (PRD 5100000596: LOG101202LCH / LOG101202LCH / 2130000164 /
+                      "GOOD EARTH Inv. INV-0498"). Read-only: change Invoice No. / Text above. */}
+                  {(() => {
+                    const poKeyed = isInventoryPoDoc(doc);
+                    const po = String(h.PurchasingOrder ?? h.poRef ?? '').split(/[,\s]+/)[0] || '';
+                    const looksPo = (v: string) => !!v && (v === po || /^2[12]30\d{6}$/.test(v));
+                    const inv = String(h.invoiceNo ?? '').trim();
+                    const goodsInv = String(h.goodsInvoiceNo ?? '').trim();
+                    const reference = poKeyed
+                      ? (!looksPo(inv) && inv) || (!looksPo(goodsInv) && goodsInv) || po
+                      : inv || goodsInv || po;
+                    const vendorAsg = poKeyed ? po : reference;
+                    const text = String(h.headerText ?? '').trim() || (poKeyed ? itemTextFor(h) : mgtShippingText(h));
+                    const box = (label: string, value: string) => (
+                      <div className="f" key={label}>
+                        <label>{label}</label>
+                        <input type="text" value={value} readOnly style={{ background: 'var(--bg-subtle, #f5f5f5)' }} />
+                      </div>
+                    );
+                    // A shipping bundle is several SAP documents — one tab each (AP, 2026-11-16).
+                    if (!poKeyed) {
+                      return (
+                        <SapDocTabs
+                          key={doc.docId}
+                          docId={doc.docId}
+                          // The Reference of one SAP document, typed here, goes on that document's
+                          // rows (extra.sapRef) and the backend sends it as is (AP, 2026-11-16).
+                          onReference={(idx, value) => idx.forEach((i) => editLineExtra(i, 'sapRef', value))}
+                          // The check builds the real payload, which needs the vendor and the PO
+                          // matched first — before Step 2 it could only fail.
+                          notReady={!map ? 'กด Step 2 — Data Mapping ด้านล่างก่อน แล้วค่อยตรวจกับ SAP' : undefined}
+                          onActiveVendor={setGlTabVendor}
+                          fromScreen={screenTabs({
+                            lines: doc.lines || [],
+                            mainVendor: String((doc as Record<string, any>).partnerCode ?? h.vendorCode ?? '').trim(),
+                            po,
+                            invoiceNo: inv,
+                            text,
+                          })}
+                        />
+                      );
+                    }
+                    return (
+                      <div style={{ marginTop: 12 }}>
+                        <span className="hint">ค่าที่จะขึ้นใน SAP (ตรวจก่อนส่ง)</span>
+                        <div className="grid" style={{ marginTop: 6 }}>
+                          {box('Reference → SAP', reference)}
+                          {box('Assignment — บรรทัดผู้ขาย', vendorAsg)}
+                          {box(poKeyed ? 'Assignment — บรรทัด GR/IR' : 'Assignment — บรรทัดค่าใช้จ่าย', po)}
+                          {box('Text — ทุกบรรทัด', text.slice(0, 50))}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                  {(() => {
+                    const cur = String(h.currency ?? '').trim().toUpperCase();
+                    const rate = Number(h.exchangeRate) || 0;
+                    const amount = Number((vendorTotals ?? h).totalAmount) || 0;
+                    if (!cur || cur === 'THB') return null;
+                    if (!rate) {
+                      return (
+                        <span className="hint">
+                          เอกสารเป็น {cur} — ปล่อยช่อง Exchange Rate ว่างไว้ SAP จะใช้อัตราในระบบ ณ วันลงบัญชี
+                          ถ้าอยากล็อกอัตราให้ตรงกับ PO (Fixed Exch.Rate) ให้กรอกลงไป
+                        </span>
+                      );
+                    }
+                    return (
+                      <span className="hint">
+                        1 {cur} = {rate.toLocaleString()} THB · {fmt(amount)} {cur} ≈{' '}
+                        <b>{fmt(Math.round(amount * rate * 100) / 100)} THB</b>
+                      </span>
+                    );
+                  })()}
+                </>
+              ),
+              'PO Reference': (
+                <>
+                  {(() => {
+                    const check = poReferenceCheck(h);
+                    if (!check) return null;
+                    return (
+                      <p
+                        className="hint"
+                        style={{
+                          margin: '0 0 12px',
+                          padding: '8px 12px',
+                          borderRadius: 8,
+                          background: check.ok ? 'rgba(0,139,83,.10)' : 'rgba(192,0,0,.08)',
+                          color: check.ok ? 'var(--brand)' : '#9C0006',
+                        }}
+                      >
+                        <i className={check.ok ? 'fa-solid fa-circle-check' : 'fa-solid fa-triangle-exclamation'} />{' '}
+                        {check.ok
+                          ? 'ใบแจ้งหนี้ตรงกับใบสั่งซื้อ — เลขที่และยอดเงินตรงกัน'
+                          : check.lines.join(' · ')}
+                      </p>
+                    );
+                  })()}
+                  {/* The dropdown is a switch, not a label. Purchase Order shows the GOODS the PO
+                      covers (22,798.00 on this bundle); Delivery Note — the default — shows the
+                      delivery being invoiced (13,751.73). The goods list is read-only here: SAP
+                      pulls the PO's own items when it posts, so this side is for checking that the
+                      invoice and the purchase order agree. */}
+                  {String(h.refDocument ?? '').trim() === 'PO'
+                    && (() => {
+                      // Domestic vendor (1xxxxxx) = no GR reference, unless someone asks for it.
+                      const dom = taxDefaultsForVendor(String(map?.header.vendor.code ?? ''))?.taxCode === 'V1';
+                      return miroGoods || !dom || showGrFields || String(h.refMatDoc ?? '').trim().length > 0;
+                    })() === false ? (
+                    <p className="hint" style={{ margin: '0 0 12px' }}>
+                      ซื้อในประเทศ — ไม่ต้องอ้างใบรับของ{' '}
+                      <button
+                        className="btn sm ghost"
+                        onClick={() => setShowGrFields(true)}
+                        style={{ marginLeft: 6 }}
+                      >
+                        PO นี้เปิด GR-Based IV?
+                      </button>
+                    </p>
+                  ) : null}
+                  {String(h.refDocument ?? '').trim() === 'PO'
+                    && (() => {
+                      const dom = taxDefaultsForVendor(String(map?.header.vendor.code ?? ''))?.taxCode === 'V1';
+                      return miroGoods || !dom || showGrFields || String(h.refMatDoc ?? '').trim().length > 0;
+                    })() && (
+                    /* GR-based invoice verification: a stock PO item can only be invoiced
+                       against the goods receipt, and SAP asks for the material document by
+                       number, fiscal year and item (M8/375). Left empty when the PO item does
+                       not use GR-based IV — nothing is then sent. */
+                    <div className="row" style={{ gap: 14, margin: '0 0 12px', alignItems: 'flex-end', flexWrap: 'wrap' }}>
+                      <label style={{ display: 'grid', gap: 4 }}>
+                        <span className="hint">Goods Receipt (Material Doc.)</span>
+                        <input
+                          value={String(h.refMatDoc ?? '')}
+                          onChange={(e) => {
+                            editHeader('refMatDoc', e.target.value.replace(/\D/g, ''));
+                            if (miroGoods) editHeader('refMatDocYear', '');
+                          }}
+                          disabled={locked}
+                          placeholder="เช่น 5000002095"
+                          style={{ width: 170 }}
+                        />
+                      </label>
+                      <label style={{ display: 'grid', gap: 4 }}>
+                        <span className="hint">Fiscal Year</span>
+                        <input
+                          value={String(h.refMatDocYear ?? '')}
+                          onChange={(e) => editHeader('refMatDocYear', e.target.value.replace(/\D/g, ''))}
+                          disabled={locked}
+                          placeholder={`เช่น ${new Date().getFullYear()}`}
+                          style={{ width: 100 }}
+                        />
+                      </label>
+                      <span className="hint" style={{ paddingBottom: 6 }}>
+                        กรอกเมื่อ PO เปิด GR-Based IV ไว้ — ว่างได้ถ้าไม่ได้เปิด
+                      </span>
+                      <div style={{ flexBasis: '100%' }}>
+                        <GoodsReceiptPicker
+                          po={poNumberOf(h).split(/[,\s]+/)[0] || ''}
+                          matDoc={String(h.refMatDoc ?? '')}
+                          year={grYear}
+                          miroGoods={miroGoods}
+                          onRefresh={miroGoods ? () => refreshGr(version => version + 1) : undefined}
+                          locked={locked}
+                          onPick={(m, y) => { editHeader('refMatDoc', m); editHeader('refMatDocYear', y); }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                  {/* The MIRO grid — Assign all, the PO item per line, the GR item, the
+                      condition — belongs to any document posted against a purchase order, not
+                      only to one whose Reference Document says "Purchase Order". A delivery-cost
+                      invoice is filed as "Delivery Note" with Category 2 and still names a PO,
+                      and on that combination the old mapping table used to appear instead: no way
+                      to assign an item, no Assign all, and so no rate or currency read from the
+                      PO either. The purchase order number is what decides it. */}
+                  {String(h.refDocument ?? '').trim() === 'PO' || poNumberOf(h).length > 0 ? (
+                    // Keyed against the purchase order the goods are either the document's own
+                    // lines (Document Type = Goods/service items) or the PO copy the read kept
+                    // beside the delivery costs (header.poLines). The second has nowhere to save
+                    // an edit, so the grid is read-only there.
+                    <>
+                    {multiPo && (() => {
+                      // One tile per PO of the bundle, in posting order — the order builds the SAP
+                      // Assignment "2230000511,604,605" and the Text. A tile shows that PO's FORM:
+                      // the goods invoice, how many charges, their total, and whether every charge
+                      // names its condition. Clicking narrows the grid to it; "All" groups the grid
+                      // by PO. The whole bundle is still sent together.
+                      const invOf = (po: string) =>
+                        String(((h.poList as Array<Record<string, any>>) || []).find((e) => e?.po === po)?.goodsInvoiceNo ?? '');
+                      const allTotal = multiPoCostRows.reduce((a, { l }) => a + (Number(l.amount) || 0), 0);
+                      const tile = (active: boolean, warn: boolean): React.CSSProperties => ({
+                        display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, textAlign: 'left',
+                        padding: '8px 12px', borderRadius: 8, cursor: 'pointer',
+                        border: `1.5px solid ${active ? 'var(--primary, #0a6ed1)' : warn ? 'var(--warn, #e08900)' : 'var(--line, #d9e0e6)'}`,
+                        background: active ? 'var(--primary-soft, #e3effb)' : 'var(--card, #fff)',
+                      });
+                      return (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+                          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'baseline', gap: 8 }}>
+                            <b>PO ในชุดนี้ ({docPos.length})</b>
+                            <span className="hint">ลำดับ PO = ลำดับใน Assignment / Text ที่ส่ง SAP · กด ‹ › เพื่อสลับ</span>
+                          </div>
+                          <div style={{ display: 'grid', gridTemplateColumns: `repeat(auto-fill, minmax(190px, 1fr))`, gap: 8 }}>
+                            <button type="button" style={tile(!selectedPo, false)} onClick={() => setSelectedPo('')}>
+                              <span style={{ fontWeight: 600 }}>ทั้งหมด</span>
+                              <span className="hint">{multiPoCostRows.length} แถว · {fmtAmt(allTotal)}</span>
+                              {unplacedPoRows.length > 0
+                                ? <span className="badge b-fail" style={{ alignSelf: 'flex-start' }}>ยังไม่ระบุ PO {unplacedPoRows.length} แถว</span>
+                                : <span className="badge b-ok" style={{ alignSelf: 'flex-start' }}>ทุกแถวมี PO</span>}
+                            </button>
+                            {docPos.map((po, k) => {
+                              const rows = multiPoCostRows.filter(({ l }) => poOfLine(l) === po);
+                              const total = rows.reduce((a, { l }) => a + (Number(l.amount) || 0), 0);
+                              const missing = rows.filter(({ l }) =>
+                                !String((l.extra as Record<string, unknown> | undefined)?.deliveryCondType ?? '').trim()).length;
+                              const warn = rows.length === 0 || missing > 0;
+                              const move = (dir: number) => {
+                                const next = docPos.slice();
+                                const j2 = k + dir;
+                                if (j2 < 0 || j2 >= next.length) return;
+                                [next[k], next[j2]] = [next[j2], next[k]];
+                                setPoOrder(next);
+                              };
+                              return (
+                                <div key={po} role="button" tabIndex={0} style={tile(selectedPo === po, warn)}
+                                  onClick={() => setSelectedPo(selectedPo === po ? '' : po)}
+                                  onKeyDown={(e) => { if (e.key === 'Enter') setSelectedPo(selectedPo === po ? '' : po); }}>
+                                  <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
+                                    <span style={{ fontWeight: 600 }}>{k + 1}. {po}</span>
+                                    {!locked && (
+                                      <span className="row" style={{ gap: 2 }}>
+                                        <button type="button" className="btn sm ghost" disabled={k === 0} aria-label="Move earlier"
+                                          title="เลื่อนขึ้นก่อน" onClick={(e) => { e.stopPropagation(); move(-1); }}>‹</button>
+                                        <button type="button" className="btn sm ghost" disabled={k === docPos.length - 1} aria-label="Move later"
+                                          title="เลื่อนลงหลัง" onClick={(e) => { e.stopPropagation(); move(1); }}>›</button>
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="hint">INV {invOf(po) || '—'}</span>
+                                  <span className="hint">{rows.length} แถว · {fmtAmt(total)}</span>
+                                  {rows.length === 0
+                                    ? <span className="badge b-warn" style={{ alignSelf: 'flex-start' }}>ไม่มีแถว</span>
+                                    : missing > 0
+                                      ? <span className="badge b-warn" style={{ alignSelf: 'flex-start' }}>ยังไม่เลือก Condition {missing}</span>
+                                      : <span className="badge b-ok" style={{ alignSelf: 'flex-start' }}>Condition ครบ</span>}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                    <PoReferenceTable
+                      key={vendorFilter || 'all'}
+                      lines={poGridLines.items}
+                      poRef={multiPo ? (selectedPo || docPos.join(', ')) : poNumberOf(h)}
+                      poChoices={multiPo ? docPos : undefined}
+                      onLinePo={
+                        multiPo && !usePoCopy && !locked
+                          ? (i, po) => editLineExtra(poGridLines.at[i], 'poRef', po)
+                          : undefined
+                      }
+                      taxDate={String(h.invoiceDate ?? '').trim()}
+                      headerTaxCode={String(h.taxCode ?? '').trim()}
+                      posted={locked}
+                      onTaxCode={
+                        usePoCopy
+                          ? undefined
+                          : (i, code) => editLineExtra(poGridLines.at[i], 'taxCode', code)
+                      }
+                      onAssignAll={usePoCopy || locked ? undefined : assignFromPo}
+                      onAutoNumber={usePoCopy || locked ? undefined : autoNumberPoItems}
+                      onUnassignAll={unassignAllPo}
+                      assigning={poAssigning}
+                      sapItemCount={poSapItems.length}
+                      sapItems={poSapItems}
+                      onAssignItem={
+                        usePoCopy || locked
+                          ? undefined
+                          : (i, item) => {
+                              const at = poGridLines.at[i];
+                              editLineExtra(at, 'sapPoItem', item);
+                              // Typed by a person = checked. Drops the "auto" badge.
+                              editLineExtra(at, 'sapPoItemAuto', '');
+                            }
+                      }
+                      onDelLine={usePoCopy || locked ? undefined : (i) => delLine(poGridLines.at[i])}
+                      matDoc={String(h.refMatDoc ?? '').trim()}
+                      onGrItem={
+                        usePoCopy || locked
+                          ? undefined
+                          : (i, item) => {
+                              const at = poGridLines.at[i];
+                              editLineExtra(at, 'sapGrItem', item);
+                              // Typed by a person = checked, same as the PO item.
+                              editLineExtra(at, 'sapGrItemAuto', '');
+                            }
+                      }
+                      deliveryCostsOnly={String(h.refDocType ?? '').trim() === '2'}
+                      showCondition={
+                        // Planned delivery costs clear the accrual the goods receipt made under a
+                        // PO condition, so each charge has to name its condition. The purchase
+                        // order holds it, but the read of the PO is refused in this tenant
+                        // (403, SAP_COM_0053), so it is picked here.
+                        ['2', '3'].includes(String(h.refDocType ?? '').trim())
+                      }
+                      onCondType={
+                        usePoCopy || locked
+                          ? undefined
+                          : (i, code) => { editLineExtra(poGridLines.at[i], 'deliveryCondType', code); editLineExtra(poGridLines.at[i], 'deliveryCondAuto', ''); }
+                      }
+                    />
+                    </>
+                  ) : (
+                    <DetailTable {...detailProps} bare />
+                  )}
+                </>
+              ),
+              Tax: (
+                <>
+                  {canChooseInvoiceTax && (
+                    <div className="f" style={{ marginBottom: 16 }}>
+                      <label htmlFor="supplier-invoice-tax-mode">ภาษีใน Supplier Invoice</label>
+                      <select
+                        id="supplier-invoice-tax-mode"
+                        value={supplierInvoiceVx ? 'VX' : 'SOURCE'}
+                        disabled={locked}
+                        onChange={e => {
+                          const value = e.currentTarget.value;
+                          setDoc(current => current ? {
+                            ...current, header: { ...current.header, supplierInvoiceTaxMode: value },
+                          } : current);
+                        }}
+                      >
+                        <option value="SOURCE">ตามรายการภาษี</option>
+                        <option value="VX">VX – ส่ง VAT 0.00 บาท</option>
+                      </select>
+                      <span className="hint">
+                        ใช้กับใบแจ้งหนี้ค่าขนส่ง ข้อมูลใบกำกับด้านล่างและ VAT นำเข้าของกรมศุลกากรยังใช้ตามเอกสาร
+                      </span>
+                      {supplierInvoiceVx && (
+                        <span className="hint">ใบแจ้งหนี้ค่าขนส่งจะส่ง VAT 0.00 บาท กรุณาตรวจบัญชีคู่รายการก่อนทำ JV ภาษีซื้อ</span>
+                      )}
+                    </div>
+                  )}
+                  <TaxDataTable
+                    key={recalVersion}
+                    {...taxProps}
+                    title={canChooseInvoiceTax ? 'ภาษีตามใบกำกับต้นทาง' : undefined}
+                    bare
+                  />
+                </>
+              ),
+              'Withholding Tax': <WhtTable key={recalVersion} {...whtProps} bare />,
             }}
           />
         </div>
@@ -2354,7 +4458,7 @@ export default function DocumentPage() {
           key={`${vendorFilter || 'all'}-${glRows.items.length}`}
           values={h}
           posted={posted}
-          onEdit={editHeader}
+          onEdit={editHeaderSynced}
           glItems={glRows.items}
           taxProps={taxProps}
           whtProps={whtProps}
@@ -2368,7 +4472,7 @@ export default function DocumentPage() {
           which is how switching to the customs vendor showed the customs rows' assignment and tax
           code beside the PREVIOUS vendor's amounts. */}
       {showGlItems && (
-        <GlItemsTable key={`${vendorFilter || 'all'}-${glRows.items.length}`} {...glProps} />
+        <GlItemsTable key={`${glVendor || 'all'}-${glRows.items.length}`} {...glProps} />
       )}
 
       {/* Chat fix -- hidden on every locked document (posted, partly posted, split): the chat
@@ -2446,7 +4550,7 @@ export default function DocumentPage() {
         <div className="card-b row">
           {/* One filled (main) button per page (UI rules, 16 Nov 2026): Step 2 until the document is
               mapped, then Step 3. */}
-          <button className={'btn' + (!map || mapStale ? ' primary' : '')} onClick={() => runMap(false)} disabled={posted || isSplit}>
+          <button className={'btn' + (!map || mapStale ? ' primary' : '')} onClick={() => runMap(false)} disabled={posted || isSplit || savingRecal}>
             <i className="fa-solid fa-magnifying-glass" /> Step 2 — Data Mapping
           </button>
           {/* MGT/Zoho Step 3: reveal the Sales Order editor above (mirrors how Step 2 reveals the
@@ -2475,8 +4579,8 @@ export default function DocumentPage() {
           {!isMgt && doc.module !== 'SO' && (
             <button
               className={'btn' + (map && !mapStale ? ' success' : '')}
-              onClick={() => setPostOpen(true)}
-              disabled={!(map && !mapStale && map.pass && !posted && !isSplit)}
+              onClick={openPostReview}
+              disabled={!(map && !mapStale && map.pass && !posted && !isSplit) || savingRecal}
             >
               ⎋ Step 3 · Review and send to SAP
             </button>
@@ -2484,6 +4588,12 @@ export default function DocumentPage() {
           {!isMgt && doc.module !== 'SO' && (
             <button className="btn" onClick={openPayload} disabled={!(map && !mapStale && map.pass)}>
               {'{}'} View Payload
+            </button>
+          )}
+          {!isMgt && ['AP', 'II'].includes(doc.module) && posted && String(h.poRef ?? '').trim() && (
+            <button className="btn" onClick={refreshApReconciliation} disabled={reconciling}>
+              <i className={`fa-solid ${reconciling ? 'fa-spinner fa-spin' : 'fa-arrows-rotate'}`} />{' '}
+              {reconciling ? 'Reading SAP…' : 'Refresh PO reconciliation'}
             </button>
           )}
           <div style={{ flex: 1 }} />
@@ -2522,7 +4632,43 @@ export default function DocumentPage() {
         />
         <div className="card-b">
           <p className="hint">Compare the original file with the data extracted in the HEADER/DETAIL sections</p>
-          {doc.provider === 'demo' ? (
+          {doc.provider !== 'demo' && hasDocumentFrames(doc.header, doc.lines || []) && (
+            <div className="row" style={{ gap: 6, marginBottom: 8 }}>
+              <button type="button" className={`btn sm${viewMode === 'frames' ? ' primary' : ''}`} onClick={() => setViewMode('frames')}>
+                <i className="fa-regular fa-square" /> แสดงกรอบที่อ่าน
+              </button>
+              <button type="button" className={`btn sm${viewMode === 'file' ? ' primary' : ''}`} onClick={() => setViewMode('file')}>
+                <i className="fa-regular fa-file-pdf" /> ไฟล์ต้นฉบับ
+              </button>
+            </div>
+          )}
+          {doc.provider !== 'demo' && viewMode === 'frames' && hasDocumentFrames(doc.header, doc.lines || []) ? (
+            <DocumentBoxes
+              docId={doc.docId}
+              header={doc.header}
+              lines={doc.lines || []}
+              // A frame the person dragged into place replaces the read's position (saved with Save).
+              onMove={posted ? undefined : (key, value) => {
+                if (key.startsWith('h:')) {
+                  // editHeader is typed for strings; the positions map is stored as the object it is.
+                  editHeader('_positions', { ...((doc.header._positions as Record<string, string>) ?? {}), [key.slice(2)]: value } as unknown as string);
+                } else if (key.startsWith('l:')) {
+                  editLineExtra(Number(key.slice(2)), '_box', value);
+                }
+              }}
+              // Read the value again from inside a moved frame and put it in the field (Save keeps it).
+              onReadRegion={posted ? undefined : async (field, page, box) => {
+                try {
+                  const r = await apiClient.post<{ value: string }>(`/api/documents/${doc.docId}/read-region`, { field, page, box });
+                  if (!r.value) { showToast('ไม่พบค่าในกรอบนี้ — ลองขยายกรอบให้ครอบข้อความ'); return; }
+                  editHeader(field, r.value);
+                  showToast(`อ่านได้ "${r.value}" — กด Save เพื่อบันทึก`, 'success');
+                } catch (e) {
+                  showToast(e instanceof Error ? e.message : String(e));
+                }
+              }}
+            />
+          ) : doc.provider === 'demo' ? (
             <p className="hint">This document was generated from sample data (demo) — no original file to view</p>
           ) : fileErr ? (
             <p className="hint">Could not open the original file: {fileErr}</p>
@@ -2562,10 +4708,12 @@ export default function DocumentPage() {
         </div>
       </Modal>
 
-      <Modal open={postOpen} onClose={() => setPostOpen(false)}>
+      {/* While a send is running the dialog cannot be closed (Cancel, ✕, Esc, backdrop): SAP may
+          already be creating documents, and closing it hid the result and the rollback note. */}
+      <Modal open={postOpen} onClose={() => { if (!posting && !checkingInvoiceReview) setPostOpen(false); }}>
         <ModalHeader
           title="Confirm Submission to SAP S/4HANA"
-          onClose={() => setPostOpen(false)}
+          onClose={() => { if (!posting && !checkingInvoiceReview) setPostOpen(false); }}
         />
         <div className="card-b">
             <>
@@ -2590,6 +4738,44 @@ export default function DocumentPage() {
                           <td>{h.poNo || ''}</td>
                         </tr>
                       </>
+                    ) : sendBreakdown.length > 1 ? (
+                      // Several suppliers on one bundle: one SAP document each, listed here so
+                      // nobody presses Send thinking it is a single invoice.
+                      <tr>
+                        <th style={{ verticalAlign: 'top' }}>
+                          จะสร้าง {sendBreakdown.length} เอกสาร
+                        </th>
+                        <td>
+                          <table style={{ minWidth: 'auto' }}>
+                            <thead>
+                              <tr>
+                                <th>Vendor</th>
+                                <th>Invoice No.</th>
+                                <th style={{ textAlign: 'right' }}>Rows</th>
+                                <th style={{ textAlign: 'right' }}>Total</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {sendBreakdown.map((v, i) => (
+                                <tr key={`${v.code}-${i}`}>
+                                  <td>{v.code}{v.name ? ` — ${v.name}` : ''}</td>
+                                  <td>{v.invoiceNo || <span className="hint">—</span>}</td>
+                                  <td style={{ textAlign: 'right' }}>{v.lines}</td>
+                                  <td style={{ textAlign: 'right' }}>{fmt(v.total)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                            <tfoot>
+                              <tr>
+                                <td colSpan={3} style={{ textAlign: 'right' }}><b>รวม</b></td>
+                                <td style={{ textAlign: 'right' }}>
+                                  <b>{fmt(sendBreakdown.reduce((a, v) => a + v.total, 0))} {h.currency || 'THB'}</b>
+                                </td>
+                              </tr>
+                            </tfoot>
+                          </table>
+                        </td>
+                      </tr>
                     ) : (
                       <>
                         <tr>
@@ -2598,30 +4784,152 @@ export default function DocumentPage() {
                         </tr>
                         <tr>
                           <th>Invoice No.</th>
-                          <td>{h.invoiceNo || ''}</td>
+                          <td>
+                            {String(h.invoiceNo ?? '').trim() || (
+                              <>
+                                {String(h.poRef ?? '').trim()}{' '}
+                                <span className="hint">(เลขอ้างอิงจากเอกสาร — ยังไม่มีเลขใบแจ้งหนี้ของผู้ขาย)</span>
+                              </>
+                            )}
+                          </td>
                         </tr>
+                        {isInventoryPoDoc(doc) && (
+                          <tr>
+                            <th>Purchasing Order</th>
+                            <td>{poNumberOf(h) || <span className="hint">ยังไม่ได้กรอก</span>}</td>
+                          </tr>
+                        )}
                       </>
                     )}
-                    <tr>
-                      <th>Number of Items</th>
-                      <td>{doc.lines.length} rows</td>
-                    </tr>
-                    <tr>
-                      <th>Total</th>
-                      <td>
-                        <b>
-                          {fmt(h.totalAmount)} {h.currency || 'THB'}
-                        </b>
-                      </td>
-                    </tr>
+                    {sendBreakdown.length > 1 ? null : (
+                      <tr>
+                        <th>Number of Items</th>
+                        <td>{doc.lines.length} rows</td>
+                      </tr>
+                    )}
+                    {reviewSupplierInvoice || sendBreakdown.length > 1 ? null : (
+                      <tr>
+                        <th>Total</th>
+                        <td>
+                          <b>
+                            {fmt(h.totalAmount)} {h.currency || 'THB'}
+                          </b>
+                        </td>
+                      </tr>
+                    )}
+                    {reviewSupplierInvoice && supplierInvoiceReview?.map((review, index) => {
+                      const term = invoicePaymentTerms.find(row => row.code === review.paymentTerms.toUpperCase());
+                      const termDescription = term?.description ??
+                        (review.paymentTerms === h.paymentTermsCode ? String(h.paymentTerms ?? '') : '');
+                      const due = expectedPaymentDueDate(review.baselineDate, termDescription);
+                      return (
+                      <Fragment key={index}>
+                        {selectableInvoices && (
+                          <tr>
+                            <th>Supplier Invoice</th>
+                            <td>
+                              {review.sapDocNo ? (
+                                <span>{review.vendor} / {review.reference} · SAP {review.sapDocNo}</span>
+                              ) : (
+                                <label>
+                                  <input
+                                    type="radio"
+                                    name="supplier-invoice-to-send"
+                                    checked={selectedInvoiceIndex === index}
+                                    onChange={() => { setSelectedInvoiceIndex(index); setPostError(null); }}
+                                    disabled={posting}
+                                  />
+                                  {' '}{review.vendor} / {review.reference}
+                                </label>
+                              )}
+                            </td>
+                          </tr>
+                        )}
+                        <tr>
+                          <th>ยอดใบแจ้งหนี้ {review.reference}</th>
+                          <td><b>{formatInvoiceReviewAmount.format(review.gross)} {review.currency}</b></td>
+                        </tr>
+                        <tr>
+                          <th>VAT ที่ส่งเข้า SAP</th>
+                          <td>{formatInvoiceReviewAmount.format(review.vat)} {review.currency}{review.taxMode === 'VX' ? ' (VX)' : ''}</td>
+                        </tr>
+                        <tr>
+                          <th>Balance จากรายการที่จะส่ง</th>
+                          <td>{formatInvoiceReviewAmount.format(review.balance)} {review.currency}</td>
+                        </tr>
+                        <tr>
+                          <th>Payment Terms</th>
+                          <td>{review.paymentTerms || 'ตามค่า SAP'}{termDescription ? ` — ${termDescription}` : ''}</td>
+                        </tr>
+                        <tr>
+                          <th>Baseline Date</th>
+                          <td>{paymentDateForDisplay(review.baselineDate)}</td>
+                        </tr>
+                        <tr>
+                          <th>Due On</th>
+                          <td>{due ? `${paymentDateForDisplay(due)} (วันที่คาดการณ์)` : 'รอ SAP คำนวณ'}</td>
+                        </tr>
+                      </Fragment>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
-              <div className="row" style={{ marginTop: 16 }}>
-                <button className="btn success" onClick={confirmPost} disabled={SEND_DISABLED || posting}>
-                  {posting ? 'Sending…' : 'Confirm send to SAP'}
+              {checkingInvoiceReview && (
+                <p className="hint" role="status">กำลังตรวจยอดและภาษีที่จะส่งเข้า SAP…</p>
+              )}
+              {postError && (
+                <div
+                  className="hint"
+                  style={{
+                    margin: '14px 0 0',
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    background: 'rgba(192,0,0,.08)',
+                    color: '#9C0006',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                    maxHeight: 220,
+                    overflow: 'auto',
+                  }}
+                >
+                  <b>{reviewSupplierInvoice && !supplierInvoiceReview?.length ? 'ตรวจข้อมูลก่อนส่งไม่สำเร็จ' : 'SAP ไม่รับเอกสาร'}</b>
+                  <br />
+                  {postError}
+                </div>
+              )}
+              {sendBlockers.length > 0 && (
+                <ul
+                  className="hint"
+                  style={{
+                    margin: '14px 0 0',
+                    padding: '10px 12px 10px 28px',
+                    borderRadius: 8,
+                    background: 'rgba(192,0,0,.08)',
+                    color: '#9C0006',
+                  }}
+                >
+                  {sendBlockers.map((b) => (
+                    <li key={b}>{b}</li>
+                  ))}
+                </ul>
+              )}
+              <div className="row" style={{ marginTop: 18 }}>
+                <button
+                  className="btn success"
+                  onClick={confirmPost}
+                  disabled={sendBlockers.length > 0 || posting || (reviewSupplierInvoice && !supplierInvoiceReview?.length)
+                    || (selectableInvoices && (!selectedInvoice || !!selectedInvoice.sapDocNo))}
+                  title={sendBlockers.join(' · ')}
+                >
+                  {posting ? 'Sending…' : selectableInvoices ? 'Send selected invoice to SAP' : 'Confirm send to SAP'}
                 </button>
-                <button className="btn" onClick={() => setPostOpen(false)}>
+                <button
+                  className="btn"
+                  onClick={() => setPostOpen(false)}
+                  disabled={posting || checkingInvoiceReview}
+                  title={posting ? 'กำลังส่งเข้า SAP — รอให้เสร็จก่อน' : undefined}
+                >
                   Cancel
                 </button>
               </div>

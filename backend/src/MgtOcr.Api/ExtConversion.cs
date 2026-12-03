@@ -21,6 +21,7 @@ public static partial class ExtConversion
         ["confidenceNote"] = pd.ConfidenceNote,
         ["tokensIn"] = pd.TokensIn,
         ["tokensOut"] = pd.TokensOut,
+        ["pages"] = pd.Pages,
         ["cost"] = pd.Cost,
         ["costIn"] = pd.CostIn,
         ["costOut"] = pd.CostOut,
@@ -53,6 +54,17 @@ public static partial class ExtConversion
         // Vendor code per line (FORM SHIPPING EXPENSE); read back by the vendor split and shown
         // in the DETAIL table's Vendor column.
         if (!string.IsNullOrWhiteSpace(l.VendorCode)) extra["vendorCode"] = l.VendorCode.Trim();
+        // The PO's own item number, shown as "<PO> / <item>" on the PO Reference tab.
+        if (!string.IsNullOrWhiteSpace(l.PoItem)) extra["poItem"] = l.PoItem.Trim();
+        // The form's COSTS heading — Local / Insurance / Fee / Overseas — which decides the G/L
+        // account the cost posts to in the SAP import file.
+        if (!string.IsNullOrWhiteSpace(l.CostType)) extra["costType"] = l.CostType.Trim();
+        // The PO of the form the row came from, on a bundle for several purchase orders.
+        if (!string.IsNullOrWhiteSpace(l.PoRef)) extra["poRef"] = l.PoRef.Trim();
+        // The supplier invoice that bills the row (MGT: one SAP document per invoice).
+        if (!string.IsNullOrWhiteSpace(l.InvoiceNo)) extra["invoiceNo"] = l.InvoiceNo.Trim();
+        // Where the row was read (page:box) — the frame drawn on "View document".
+        if (!string.IsNullOrWhiteSpace(l.SourceBox)) extra["_box"] = l.SourceBox.Trim();
         // INPUT / DEFERRED for a VAT row — drives the input-VAT report vs ภาษีซื้อรอเรียกเก็บ.
         if (!string.IsNullOrWhiteSpace(l.TaxKind)) extra["taxKind"] = l.TaxKind.Trim();
         // Identity of the tax invoice behind a VAT row — one row per invoice in the Input VAT file
@@ -63,6 +75,17 @@ public static partial class ExtConversion
         if (!string.IsNullOrWhiteSpace(l.IssuerTaxId)) extra["issuerTaxId"] = l.IssuerTaxId.Trim();
         if (!string.IsNullOrWhiteSpace(l.IssuerBranch)) extra["issuerBranch"] = l.IssuerBranch.Trim();
         if (l.BaseAmount != 0) extra["baseAmount"] = l.BaseAmount;
+        // Non VAT / Before VAT / VAT of a form cost row — the DETAIL table's three columns. Written
+        // together, or not at all, so the screen can tell "not split" from "split, VAT 0".
+        if (l.NonVatAmount != 0 || l.BeforeVatAmount != 0 || l.VatAmount != 0)
+        {
+            extra["nonVat"] = Math.Round(l.NonVatAmount, 2).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+            // Before VAT is the WHOLE figure before VAT — non-VAT part + VAT-able part — the way
+            // Finance reads an invoice summary (PROMPT: 3,590.64 + 1,500.00); Non VAT is shown as
+            // the part of it that carries no tax. Amount (AP) = Before VAT + VAT.
+            extra["beforeVat"] = Math.Round(l.NonVatAmount + l.BeforeVatAmount, 2).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+            extra["vat"] = Math.Round(l.VatAmount, 2).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+        }
         if (extra.Count > 0) d["extra"] = extra;
         return d;
     }

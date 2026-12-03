@@ -39,6 +39,10 @@ export interface SapBusinessPartner {
    *  filled in when SAP has one, regardless of whether the search was by Tax ID or by name, so it
    *  can be shown/used even when the document being matched had none of its own. */
   taxId?: string | null;
+  /** Vendor searches only (party='vendor'): true = extended to the signed-in company's SAP Company
+   *  Code; false = exists in SAP but a supplier invoice posted to it fails with F5/104;
+   *  null/undefined = not checked. */
+  inCompanyCode?: boolean | null;
 }
 
 export interface SapBusinessPartnerSearchResult {
@@ -51,14 +55,17 @@ export interface SapBusinessPartnerSearchParams {
   taxId?: string;
   /** SAP customer code (BusinessPartner id) — matched as a substring, so a prefix works. */
   code?: string;
+  /** 'vendor' scopes by Company Code extension instead of the customer AuthorizationGroup. */
+  party?: 'customer' | 'vendor';
   top?: number;
 }
 
 // companyCode is NOT sent here on purpose: the backend derives the AuthorizationGroup scope from
 // the signed-in user's own company (see SapBusinessPartnerController.Find), not from anything the
 // client passes, so a caller can't ask for another company's data by changing a query param.
-export const searchSapBusinessPartner = ({ name, taxId, code, top = 10 }: SapBusinessPartnerSearchParams) => {
+export const searchSapBusinessPartner = ({ name, taxId, code, party, top = 10 }: SapBusinessPartnerSearchParams) => {
   const qs = new URLSearchParams();
+  if (party) qs.set('party', party);
   if (taxId) qs.set('taxId', taxId);
   if (code) qs.set('code', code);
   if (name) qs.set('name', name);
@@ -289,3 +296,67 @@ export interface SapSalesEmployee {
 
 export const getSapSalesEmployees = () =>
   api.get<{ count: number; results: SapSalesEmployee[] }>('/api/sap/sales-employees');
+
+/* The purchase order behind a supplier invoice, read from SAP — the only place its ITEM numbers
+   exist. SAP numbers PO items with gaps (10, 40, 50, 60 on PO 2230000020), so a MIRO posted
+   against the PO has to name those exact numbers; the printed PO renumbers its rows 1, 2, 3 and
+   the shipping form does not carry them at all.
+   `configured: false` means Sap:PurchaseOrder:BaseUrl is not set — show that rather than an empty
+   purchase order.
+   Backend: GET /api/sap/purchase-order/{po} (MgtOcr.Sap.SapPurchaseOrderClient). */
+
+export interface SapPurchaseOrderItem {
+  purchaseOrder: string;
+  item: string;
+  material: string;
+  text: string;
+  quantity: number;
+  unit: string;
+  netPrice: number;
+  currency: string;
+  plant: string;
+  taxCode: string;
+  /** The PO's own conditions for this item — ZFRE, ZLH1, ZED1 ... A planned delivery cost is
+   *  settled by naming the condition it was accrued under, so these are what the Condition
+   *  column offers. PMP0 (base price) and DCD1 are left out by the backend. */
+  conditions?: SapPoCondition[];
+  /** PriceDetnExchangeRate — the rate this item was priced at (33.50860 on PO 2230000031). */
+  exchangeRate?: number;
+}
+
+/** One condition on a PO item. `rateValue`/`rateCurrency` is what was typed into the PO
+ *  (13,751.73 THB), `amount`/`amountCurrency` the same in the PO's currency (410.39 USD). */
+export interface SapPoCondition {
+  item: string;
+  conditionType: string;
+  rateValue: number;
+  rateCurrency: string;
+  amount: number;
+  amountCurrency: string;
+  isGroupCondition: boolean;
+  isForAccrual: boolean;
+}
+
+/** The purchase order's own header — who it is for and under which company. Used to catch an
+ *  invoice pointed at the wrong PO before it is sent: PO 2230000020 is Kimex 2000014 / company
+ *  2000. Null when the service does not return it. */
+export interface SapPurchaseOrderHead {
+  purchaseOrder: string;
+  supplier: string;
+  supplierName: string;
+  companyCode: string;
+  purchasingOrganization: string;
+  currency: string;
+  paymentTerms?: string;
+}
+
+export const getSapPurchaseOrder = (purchaseOrder: string) =>
+  api.get<{
+    purchaseOrder: string;
+    configured: boolean;
+    count: number;
+    items: SapPurchaseOrderItem[];
+    head?: SapPurchaseOrderHead | null;
+    /** The rate the PO was priced at; 0 when the PO is already in company code currency. */
+    exchangeRate?: number;
+  }>('/api/sap/purchase-order/' + encodeURIComponent(purchaseOrder.trim()));
