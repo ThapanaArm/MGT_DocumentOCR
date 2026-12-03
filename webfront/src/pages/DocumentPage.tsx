@@ -65,6 +65,7 @@ import SapDocTabs, { SAP_DELIVERY_COST_LABELS, screenTabs } from '../components/
 import DocumentBoxes, { hasDocumentFrames } from '../components/document/DocumentBoxes';
 import MappingCards from '../components/document/MappingCards';
 import ChatFixCard from '../components/document/ChatFixCard';
+import SoMappingIssues from '../components/document/SoMappingIssues';
 import LineExtraModal from '../components/document/LineExtraModal';
 import MasterEditModal, {
   type MasterEditState,
@@ -73,9 +74,14 @@ import { api as apiClient, fetchBlobUrl,
   ApiError,
 } from '../api/client';
 import { createMaster, updateMaster } from '../api/masters';
+<<<<<<< HEAD
 import type { SapBusinessPartner, SapLastPrice, SapMaterial, SapMaterialDetail, SapPartnerFunctionLink, SapSalesEmployee, SapSalesEmployeeSuggestion } from '../api/sap';
 import { getSapLastPrice, getSapMaterialDetail, getSapPurchaseOrder, getSapSalesEmployees, getSapLastSalesEmployee } from '../api/sap';
 import type { SapPurchaseOrderHead, SapPurchaseOrderItem } from '../api/sap';
+=======
+import type { SapBusinessPartner, SapLastPrice, SapMaterial, SapPartnerFunctionLink, SapSalesEmployee, SapSalesEmployeeSuggestion } from '../api/sap';
+import { getSapLastPrice, getSapSalesEmployees, getSapLastSalesEmployee } from '../api/sap';
+>>>>>>> develop-mgt
 import type {
   ZohoAccount,
   ZohoShipToInfo,
@@ -91,6 +97,8 @@ import SapSalesOrderStep, {
   type SalesOrderStepHandle,
 } from '../components/document/steps/SapSalesOrderStep';
 import ZohoSalesOrderStep from '../components/document/steps/ZohoSalesOrderStep';
+import SoSplitBoard from '../components/document/SoSplitBoard';
+import { useSoShipToOptions } from '../components/document/useSoShipToOptions';
 
 // Deprecated. The backend no longer reads any "user" value sent by the client — it stamps the
 // identity from the validated Entra ID token instead, so whatever is passed here is discarded.
@@ -1110,12 +1118,12 @@ export default function DocumentPage() {
   // same regardless of SAP vs Zoho). Everything else on this page -- loading, re-OCR, chat,
   // split, master-edit, and the SAP/Zoho-specific steps -- consumes these.
   const {
-    doc, setDoc, map, setMap, failed, setFailed, manual, runMap,
+    doc, setDoc, map, setMap, mapStale, failed, setFailed, manual, runMap,
     editHeader, editLine, editLineExtra, addLine, delLine,
     editGlItem, addGlItem, delGlItem,
     editTaxItem, addTaxItem, delTaxItem,
     editWhtItem, addWhtItem, delWhtItem,
-    setManualLine,
+    setManualLine, manualLineKey,
   } = useDocumentEditor(USER);
   // Where this document is posted, decided by company x module: an MGT Sales Order goes to
   // Zoho CRM, everything else (liability modules, and Sales Orders under any other company)
@@ -1128,10 +1136,22 @@ export default function DocumentPage() {
   const [chatImage, setChatImage] = useState<string | null>(null);
   const [chatProvider, setChatProvider] = useState('gemini');
   const [reocrEngine, setReocrEngine] = useState('gemini');
+<<<<<<< HEAD
   const recalBaseline = useRef<DocModel | null>(null);
   const [recalculated, setRecalculated] = useState<DocModel | null>(null);
   const [recalVersion, setRecalVersion] = useState(0);
   const [savingRecal, setSavingRecal] = useState(false);
+=======
+  // "Split Sales Order" board (SO only) and the ship-to list its cards pick from.
+  const [splitOpen, setSplitOpen] = useState(false);
+  const splitShipTos = useSoShipToOptions({
+    enabled: splitOpen && !!map,
+    isMgt,
+    customerCode: String(map?.header.customer?.code || ''),
+    soldToSapCode: String(map?.header.customer?.sapCode || map?.header.customer?.code || ''),
+    salesOrg: isMgt ? '1000' : '2000',
+  });
+>>>>>>> develop-mgt
 
   // Keep the working document's salesOrg in step with the active company view. The /map, /payload
   // and /post requests all send doc.header, and the backend resolves the company from
@@ -1675,17 +1695,94 @@ export default function DocumentPage() {
   const isSplit = doc.status === 'SPLIT';
   // Some of this document's delivery-date Sales Orders are already in SAP/Zoho: locked like a posted
   // document (editing would diverge from what was sent) — only "send the remaining ones" is allowed.
-  const partial = doc.status === 'PARTIAL';
+  // POSTING = another request is sending this document right now: locked like a partly posted one.
+  const partial = doc.status === 'PARTIAL' || doc.status === 'POSTING';
   // A split parent must be read-only: its lines now live in the child Sales Orders, so editing it
   // would diverge from what was actually created. `locked` gates every editing surface (header/detail/
   // mapping/tax/wht/gl) for BOTH posted and split, while `posted` alone still drives the posted-only
   // UI (the "sent to SAP" banner, step 3). Split shows its own banner + status below.
   const locked = posted || isSplit || partial;
+<<<<<<< HEAD
   const editShippingPostingDate = !grLocked && doc.module === 'AP' && String(invoiceCompanyCode).trim() === '1000'
     && String(doc.apDocCategory ?? '').trim().toUpperCase() === 'INVENTORY'
     && String(h.refDocType ?? '').trim() !== '1';
   const derivedPostingDate = miroGoods && !grLocked ? checkedGr?.date ?? ''
     : editShippingPostingDate ? (h.shippingPostingDateOverride || h.invoiceDate || '') : undefined;
+=======
+  // Ship-to of one SO Group (Sales Order step's group table). Stored on the header as
+  // soGroupShipTos[soGroup] -- null clears it so the group falls back to the document's ship-to --
+  // and saved through the silent re-map like the per-line Delivery Date / SO Group edits. The
+  // backend does not treat this key as a header text edit, so the matched customer is kept.
+  const setGroupShipTo = (soGroup: string, data: Record<string, unknown> | null) => {
+    if (locked) return;
+    const current = { ...((doc.header.soGroupShipTos as Record<string, unknown>) || {}) };
+    if (data) current[soGroup] = data;
+    else delete current[soGroup];
+    const next = { ...doc, header: { ...doc.header, soGroupShipTos: current } };
+    setDoc(next);
+    void runMap(true, next);
+  };
+  // GLC VAT mode from the Step 3 summary (header.vatMode) -- saved the same silent way; 'include'
+  // makes the backend send each price ÷ 1.07 (see SapPayloadBuilder).
+  // "Change unit" popup (GLC Step 3): the line's unit, quantity and price change together so the
+  // amount stays the same (350 KG x 500 -> 7 DR x 25,000), saved through the silent re-map.
+  const fixLineUnit = (index: number, fix: { uom: string; qty: number; price: number; amount: number }) => {
+    if (locked || !doc.lines[index]) return;
+    const lines = doc.lines.slice();
+    lines[index] = { ...lines[index], uom: fix.uom, qty: fix.qty, price: fix.price, amount: fix.amount };
+    const next = { ...doc, lines };
+    setDoc(next);
+    void runMap(true, next);
+  };
+  // GLC freight charge (SHIPPING / ค่าขนส่ง): the person's call on a line -- 'freight' = send its amount
+  // as the Freight condition on the Sales Order header, 'item' = map it to a Material as usual.
+  // Stored on the line (extra.charge) and saved through the same silent re-map.
+  const setLineCharge = (index: number, value: 'freight' | 'item' | '') => {
+    if (locked || !doc.lines[index]) return;
+    const lines = doc.lines.slice();
+    lines[index] = { ...lines[index], extra: { ...(lines[index].extra || {}), charge: value } };
+    const next = { ...doc, lines };
+    setDoc(next);
+    void runMap(true, next);
+    showToast(value === 'freight' ? `Row ${index + 1} will be sent as Freight` : `Row ${index + 1} is an item again`, 'success');
+  };
+  // How the freight is shared between the Sales Orders (Step 3); null = all on the first one.
+  const setFreightSplit = (split: Record<string, number> | null) => {
+    if (locked) return;
+    const header = { ...doc.header };
+    if (split) header.soGroupFreight = split;
+    else delete header.soGroupFreight;
+    const next = { ...doc, header };
+    setDoc(next);
+    void runMap(true, next);
+  };
+  const setVatMode = (mode: string) => {
+    if (locked || doc.header.vatMode === mode) return;
+    const next = { ...doc, header: { ...doc.header, vatMode: mode } };
+    setDoc(next);
+    void runMap(true, next);
+  };
+  // Save from the Split Sales Order board: each line's SO Group + each Sales Order's ship-to, in one
+  // silent re-map (which stores them). Group "1" is stored blank, like a line never split.
+  const saveSplit = (groups: string[], shipTos: Record<string, Record<string, unknown>>) => {
+    if (locked) return;
+    const lines = doc.lines.map((l, i) => ({
+      ...l,
+      extra: { ...(l.extra || {}), soGroup: groups[i] && groups[i] !== '1' ? groups[i] : '' },
+    }));
+    const next = { ...doc, lines, header: { ...doc.header, soGroupShipTos: shipTos } };
+    setDoc(next);
+    setSplitOpen(false);
+    void runMap(true, next);
+    const n = new Set(groups).size;
+    showToast(n > 1 ? `Items split into ${n} Sales Orders` : 'All items are on one Sales Order', 'success');
+  };
+  // Confirm button on a row added after the last mapping (Detail table / Mapping card): the same
+  // re-map as Step 2, with its result toast, but the page stays where the person is working.
+  const confirmNewRow = () => {
+    if (!locked) void runMap(false, undefined, { scroll: false });
+  };
+>>>>>>> develop-mgt
   // Uploaded file of a never-posted document is removed after the retention period (FileCleanupWorker).
   const retention = fileRetention(doc, doc.retentionHours);
   const fileExpired = retention.kind === 'expired';
@@ -1716,6 +1813,59 @@ export default function DocumentPage() {
       setSelectedZohoShipTo(null);
     }
     runMap(true);
+  };
+
+  // Same comparison the mapping engine uses (MappingHelpers.Norm): lower-case, legal-entity words
+  // stripped, only a-z / 0-9 / Thai kept — so "MILOTT LABORATORIES CO., LTD." and
+  // "Milott Laboratories Co.,Ltd." count as the same name.
+  const normName = (v: unknown) =>
+    String(v ?? '')
+      .toLowerCase()
+      .replace(/บริษัท|จำกัด|มหาชน|หจก\.|ห้างหุ้นส่วนจำกัด|co\.,?\s*ltd\.?|company|limited|public|pcl\.?|corp\.?|inc\.?/g, '')
+      .replace(/[^a-z0-9\u0E00-\u0E7F]/g, '');
+
+  // A customer picked by hand on the Customer card (candidate list or "Select master mapping"):
+  // besides matching this document, REMEMBER the document's customer name for that code (7 Oct
+  // 2026). If no master row of that code already carries this name in CompanyName, a new row is
+  // added (copy of the code's existing row, CompanyName = the name on this document), so the next
+  // document written the same way — e.g. a branch that uses the English name — maps by itself.
+  const pickHeader = (k: string, v: string) => {
+    setManualHeader(k, v);
+    if (k !== 'customer' || !v || doc.module !== 'SO') return;
+    const docName = (h.customerName || '').trim();
+    if (!normName(docName)) return;
+    const sameCode = masters.customers.filter(
+      (c) => String(c.ComcompyCodeSAP ?? '').trim() === v && String(c.SalesOrg) === companyCode,
+    );
+    if (sameCode.length === 0 || sameCode.some((c) => normName(c.CompanyName) === normName(docName))) return;
+    // Mapping this document is immediate, but adding the OCR name as a permanent customer alias is
+    // a separate decision. Everyone who can map may still teach the master; confirmation prevents
+    // an OCR typo or an accidental customer click from silently affecting future documents.
+    if (!window.confirm(
+      `Use customer ${v} for this document and remember the name "${docName}" for future documents?`,
+    )) return;
+    const base = sameCode[0];
+    void (async () => {
+      try {
+        await createMaster('customers', {
+          SalesOrg: companyCode,
+          ComcompyCodeSAP: v,
+          CompanyName: docName,
+          CompanyNameSAP: base.CompanyNameSAP ?? '',
+          TaxId: base.TaxId || h.customerTaxId || '',
+          Branch: base.Branch ?? '',
+          DistChannel: base.DistChannel ?? '',
+          Division: base.Division ?? '',
+          Currency: base.Currency ?? '',
+          PaymentTerms: base.PaymentTerms ?? '',
+          IsActive: 1,
+        });
+        await loadMasters(true);
+        showToast(`Remembered "${docName}" for customer ${v}`);
+      } catch {
+        // Best-effort: the match on this document already stands; only the "remember" step failed.
+      }
+    })();
   };
 
   // GLC: apply the SAP sales area the person picked (or the single one auto-used) on the Customer
@@ -2429,10 +2579,10 @@ export default function DocumentPage() {
     setMasterEdit({
       tab: so ? 'custmaterials' : 'apmaterials',
       rowKey: null,
-      prefill: so ? { SalesOrg: companyCode, CustomerCode: customerCode, MaterialCodeCode: l.extCode || '', MaterialCodeName: l.desc || '' } : { Description: l.desc || '', Uom: l.uom || '', Plant: '1000' },
+      prefill: so ? { SalesOrg: companyCode, CustomerCode: customerCode, MaterialCodeCode: l.extCode || '', MaterialCodeName: l.desc || '', ExtUom: l.uom || '', SapUom: normUom(l.uom || ''), Factor: 1 } : { Description: l.desc || '', Uom: l.uom || '', Plant: '1000' },
       dupes: so ? findDupes(masters, 'custmaterials', l.desc, null, (x) => x.CustomerCode === customerCode && String(x.SalesOrg) === companyCode) : findDupes(masters, 'apmaterials', l.desc, null),
       onSaved: async (code) => {
-        manual.current.lines[i] = code;
+        manual.current.lines[manualLineKey(i)] = code;
         if (!so) await learnMaterial(doc.docId, { partnerCode: doc.partnerCode, extCode: l.extCode, extDesc: l.desc, materialCode: code });
         await loadMasters(true);
         await runMap(true);
@@ -2446,7 +2596,11 @@ export default function DocumentPage() {
   // point for the SAP Unit field in the confirmation popup below — the person still reviews and
   // can correct it in that popup, this is never applied blind to what gets saved or posted.
   const normUom = (s: string) => {
-    const t = (s || '').trim().toLowerCase().replace(/s$/, '');
+    // "G." / "KG." / "pcs." on a document: the trailing dot is an abbreviation mark, not part of the
+    // unit (Thai keys like "กก." are still looked up with their dot first, below).
+    const raw = (s || '').trim().toLowerCase();
+    const noDot = raw.replace(/\.+$/, '');
+    const t = noDot.replace(/s$/, '');
     const map: Record<string, string> = {
       kilogram: 'KG', kilo: 'KG', kg: 'KG',
       // Thai spellings — GLC documents write units in Thai ("กิโลกรัม", "กรัม"), which must still
@@ -2461,199 +2615,77 @@ export default function DocumentPage() {
       box: 'BOX', bag: 'BAG', drum: 'DRUM',
       'กล่อง': 'BOX', 'ถุง': 'BAG', 'ถัง': 'DRUM',
     };
-    return map[t] || t.toUpperCase();
+    return map[raw] || map[noDot] || map[t] || t.toUpperCase();
   };
 
-  // Picking a SAP search result saves the CustomerMaterial mapping, then (only when needed) pops an
-  // editable confirmation for the Unit Conversion rule, pre-filled from SAP. The old ocr.Material
-  // ("apmaterials") master step was removed — material data now lives entirely in CustomerMaterial,
-  // and unit handling in ocr.UomConversion. Because there is no material base unit anymore, a
-  // conversion rule is created whenever the document's unit isn't already a code SAP recognises.
+  // Review the document name and units together before writing either master mapping.
   const useSapMaterial = (i: number, material: SapMaterial) =>
     guard(async () => {
       const customerCode = map?.header.customer?.code || doc.partnerCode;
-      if (!customerCode) {
-        showToast('Please identify the customer first');
-        return;
-      }
+      if (!customerCode) { showToast('Please identify the customer first'); return; }
       const line = doc.lines[i];
-      const docUnit = (line.uom || '').trim();
-
-      let detail: SapMaterialDetail | null = null;
+      let lastPrice: SapLastPrice | null = null;
       try {
-        detail = (await getSapMaterialDetail(material.materialCode)).detail;
-      } catch {
-        detail = null; // best-effort only — the popup below just opens with blanker defaults
-      }
-
-      const finishLine = async () => {
-        await setManualLine(i, material.materialCode);
-        showToast(`Selected Material ${material.materialCode} from SAP`);
-      };
-
-      const maybeAddUomRule = async () => {
-        const baseUnit = (detail?.baseUnit || '').trim();
-        const alreadyHasRule = masters.uoms.some((u) =>
-          u.MaterialCode === material.materialCode
-            && String(u.ExtUom || '').trim().toLowerCase() === docUnit.toLowerCase(),
-        );
-        // With ocr.Material gone the SO mapping has no base unit and relies entirely on these
-        // UomConversion rules. Skip only when the document literally already uses a unit SAP knows
-        // for this material (its base unit or an alternative, e.g. "KG"/"BAG") — SAP takes that
-        // as-is. A word like "Kilogram" always needs a rule.
-        const alts = detail?.altUnits || [];
-        const sapUnits = [baseUnit, ...alts.map((a) => a.unit)].filter((u) => !!u && u.length > 0);
-        const docIsSapCode = sapUnits.some((u) => u.toLowerCase() === docUnit.toLowerCase());
-        if (alreadyHasRule || docUnit.length === 0 || docIsSapCode) {
-          await finishLine();
-          return;
-        }
-
-        // GLC only (this whole useSapMaterial path is GLC/SAP-only — see the MGT/Zoho counterpart
-        // below): NO unit conversion. Per the user, GLC sells in the document's own unit — almost
-        // always KG, occasionally G — even when the material is physically packaged as a BAG/DRUM,
-        // so the SAP unit must be the DOCUMENT's unit normalized to a SAP code (กิโลกรัม -> KG),
-        // NOT the material's SAP base unit (which for a "...-BG-..." material comes back as BAG and
-        // would wrongly turn "40 KG" into "40 BAG"). Factor is always 1 — this row is a pure
-        // KG->KG normalization, not a pack-size conversion. Picking the actual unit is a human
-        // decision (CS asks Sales) made outside the software; the popup just lets them confirm/
-        // correct the defaulted unit. Last Price (best-effort, live from SAP — see getSapLastPrice)
-        // is shown alongside purely as reference, never written to the saved row.
-        // Prefer the matched customer's SAP code (SoldToParty) for the billing lookup; for GLC it
-        // equals customerCode (both are ComcompyCodeSAP), but sapCode is the authoritative SAP key.
-        const lastPriceCustomer = map?.header.customer?.sapCode || customerCode;
-        let lastPrice: SapLastPrice | null = null;
-        try {
-          lastPrice = (await getSapLastPrice(lastPriceCustomer, material.materialCode)).price;
-        } catch {
-          lastPrice = null; // best-effort only — never blocks confirming the unit
-        }
-
-        setMasterEdit({
-          tab: 'uoms',
-          rowKey: null,
-          prefill: {
-            MaterialCode: material.materialCode,
-            ExtUom: docUnit,
-            // The document's own unit normalized to a SAP code (KG/G), NOT the material's SAP base
-            // unit — GLC never converts to the pack unit (BAG/DRUM). Falls back to the raw doc unit
-            // only if normalization can't map it, so the person can fix it in the popup.
-            SapUom: normUom(docUnit) || docUnit,
-            Factor: 1,
-          },
-          lastPrice,
-          onSaved: async () => {
-            await loadMasters(true);
-            await finishLine();
-          },
-        });
-      };
-
-      const finishSapMaterial = async () => {
-        const existingCm = masters.custmaterials.find((m) =>
-          m.MaterialCodeSAP === material.materialCode
-            && m.CustomerCode === customerCode
-            && String(m.SalesOrg) === companyCode
-            && customerMaterialCoversLine(m, line),
-        );
-        if (!existingCm) {
-          await createMaster('custmaterials', {
-            SalesOrg: companyCode,
-            CustomerCode: customerCode,
-            // MaterialCodeCode is required by the master form, so the SAP code stands in when the
-            // document has no customer item code (harmless: matching only uses it when the line has one).
-            MaterialCodeCode: line.extCode || material.materialCode,
-            // The DOCUMENT's wording, so the next PO is recognised (see customerMaterialCoversLine).
-            MaterialCodeName: line.desc || material.materialDescription,
-            MaterialCodeSAP: material.materialCode,
-            Isactive: 1,
-          });
-          await loadMasters(true);
-        }
-        await maybeAddUomRule();
-      };
-
-      // ocr.Material (apmaterials) master was removed — no material-master step anymore. Save the
-      // CustomerMaterial mapping directly, then (only if needed) confirm the UoM conversion rule.
-      await finishSapMaterial();
+        lastPrice = (await getSapLastPrice(map?.header.customer?.sapCode || customerCode, material.materialCode)).price;
+      } catch { /* Reference price is optional. */ }
+      openMaterialMapping(i, material.materialCode, material.materialDescription || '', normUom(line.uom || ''), 1, lastPrice);
     });
 
-  // MGT/Zoho counterpart of useSapMaterial: the candidate came from the matched Deal's Ordered
-  // Items, so there is nothing to look up in SAP — save a CustomerMaterial mapping straight away
-  // and, when the document unit differs from the Deal item's selling unit, save the conversion
-  // rule too. Example: Deal unit BAG, Sub Unit KG, ratio 25 => 1 KG = 0.04 BAG.
-  const saveZohoMaterial = (i: number, item: ZohoDealItem) =>
-    guard(async () => {
-      const customerCode = map?.header.customer?.code || doc.partnerCode;
-      if (!customerCode) {
-        showToast('Please identify the customer first');
-        return;
-      }
-      const matCode = (item.materialCode || '').trim();
-      if (!matCode) {
-        showToast('This item has no Material Code in Zoho');
-        return;
-      }
-      const line = doc.lines[i];
-      const existingCm = masters.custmaterials.find((m) =>
-        m.MaterialCodeSAP === matCode
-          && m.CustomerCode === customerCode
-          && String(m.SalesOrg) === companyCode
-          && customerMaterialCoversLine(m, line),
-      );
-      if (!existingCm) {
-        await createMaster('custmaterials', {
-          SalesOrg: companyCode,
-          CustomerCode: customerCode,
-          MaterialCodeCode: line.extCode || matCode,
-          // The DOCUMENT's wording, so the next PO is recognised (see customerMaterialCoversLine).
-          MaterialCodeName: line.desc || item.materialName || item.materialDescription,
-          MaterialCodeSAP: matCode,
-          Isactive: 1,
-        });
+  const openMaterialMapping = (
+    i: number, code: string, name: string, orderUnit: string, factor: number,
+    lastPrice?: SapLastPrice | null,
+  ) => {
+    const customerCode = map?.header.customer?.code || doc.partnerCode;
+    if (!customerCode) { showToast('Please identify the customer first'); return; }
+    const line = doc.lines[i];
+    const existing = masters.custmaterials.find((m) =>
+      m.MaterialCodeSAP === code && m.CustomerCode === customerCode
+        && String(m.SalesOrg) === companyCode && customerMaterialCoversLine(m, line));
+    const rule = masters.uoms.find((u) =>
+      String(u.MaterialCode || '') === code && String(u.SalesOrg || '') === companyCode
+        && String(u.ExtUom || '').trim().toLowerCase() === (line.uom || '').trim().toLowerCase());
+    setMasterEdit({
+      tab: 'custmaterials',
+      rowKey: existing?.Id ?? null,
+      lockMaterial: { code, name, docQty: Number(line.qty) || undefined, row: i + 1 },
+      prefill: {
+        SalesOrg: companyCode, CustomerCode: customerCode,
+        MaterialCodeCode: line.extCode || code,
+        MaterialCodeName: line.desc || name, MaterialCodeSAP: code, Isactive: 1,
+        ExtUom: line.uom || '', SapUom: rule?.SapUom || orderUnit,
+        Factor: rule?.Factor || factor, SapUomIso: rule?.SapUomIso || '',
+      },
+      lastPrice,
+      onSaved: async (savedCode) => {
         await loadMasters(true);
-      }
-
-      const docUnit = (line.uom || '').trim();
-      const zohoUnit = (item.unit || '').trim();
-      const existingRule = masters.uoms.find((u) =>
-        String(u.MaterialCode ?? u.MaterialCodeSAP ?? '') === matCode
-          && String(u.ExtUom || '').trim().toLowerCase() === docUnit.toLowerCase()
-          && (!u.SalesOrg || String(u.SalesOrg) === companyCode),
-      );
-      const ratio = Number(item.conversionRatio);
-      const zohoDefaultFactor = Number.isFinite(ratio) && ratio > 0 ? 1 / ratio : 1;
-      const existingFactor = Number(existingRule?.Factor);
-      const existingRuleMatchesZoho = !!existingRule
-        && String(existingRule.SapUom || '').trim().toLowerCase() === zohoUnit.toLowerCase()
-        && (!Number.isFinite(ratio) || ratio <= 0 || Math.abs(existingFactor - zohoDefaultFactor) < 0.000001);
-      const finishLine = async () => {
-        await loadMasters(true);
-        await setManualLine(i, matCode);
-        showToast(`Saved Material ${matCode} from the Deal`);
-      };
-
-      if (!docUnit || !zohoUnit || docUnit.toLowerCase() === zohoUnit.toLowerCase() || existingRuleMatchesZoho) {
-        await finishLine();
-        return;
-      }
-
-      const factor = zohoDefaultFactor;
-      setMasterEdit({
-        tab: 'uoms',
-        rowKey: existingRule?.Id ?? null,
-        prefill: {
-          MaterialCode: matCode,
-          ExtUom: docUnit,
-          SapUom: zohoUnit,
-          Factor: factor,
-          Note: Number.isFinite(ratio) && ratio > 0
-            ? `Zoho: 1 ${zohoUnit} = ${ratio} ${docUnit} (document #${doc.docId})`
-            : `Zoho unit conversion — please verify Factor (document #${doc.docId})`,
-        },
-        onSaved: finishLine,
-      });
+        await setManualLine(i, savedCode);
+        showToast('Saved Material ' + savedCode + ' and UOM', 'success');
+      },
     });
+  };
+
+  const saveZohoMaterial = (i: number, item: ZohoDealItem) => {
+    const code = (item.materialCode || '').trim();
+    if (!code) { showToast('This item has no Material Code in Zoho'); return; }
+    const ratio = Number(item.conversionRatio);
+    const sameUnit = (doc.lines[i].uom || '').trim().toLowerCase() === (item.unit || '').trim().toLowerCase();
+    openMaterialMapping(i, code, item.materialName || item.materialDescription || '',
+      (item.unit || '').trim(), !sameUnit && Number.isFinite(ratio) && ratio > 0 ? 1 / ratio : 1);
+  };
+
+  // MGT: a line Master Mapping already matched is changed to another Deal item / Zoho Material.
+  // Megachem (5 Nov 2026): for THIS document only -- no CustomerMaterial row and no UoM rule are
+  // written (Zoho converts with the Deal / Material's own Conversion Ratio at send time).
+  const pickZohoMaterialForDoc = (i: number, item: ZohoDealItem) => {
+    const matCode = (item.materialCode || '').trim();
+    if (!matCode) {
+      showToast('This item has no Material Code in Zoho');
+      return;
+    }
+    const name = item.materialName || item.materialDescription || '';
+    setManualLine(i, matCode, name ? `${matCode} — ${name}` : matCode);
+    showToast(`Row ${i + 1}: ${matCode} is used for this document only — Master Mapping is unchanged`);
+  };
 
   const addUomRule = (i: number) => {
     const l = doc.lines[i];
@@ -2879,7 +2911,7 @@ export default function DocumentPage() {
             // SAP path (or a Zoho code that only matched a CustomerMaterial row, not a Deal Item):
             // set the manual override for Step 2, same as picking a code straight from the Material
             // dropdown's plain (non-SAP-search) path.
-            manual.current.lines[idx] = code;
+            manual.current.lines[manualLineKey(idx)] = code;
           }
         }
         // The AI may also have picked a Ship-to for the whole document -- e.g. "เปลี่ยนที่อยู่จัดส่ง
@@ -3380,6 +3412,7 @@ export default function DocumentPage() {
     // Save + re-map silently (same path setLineSalesEmployee uses), so the note is stored and
     // the SAP/Zoho payload — built from the stored document — includes it.
     onCommitLineExtra: () => { if (!locked) runMap(true); },
+    onConfirmLine: confirmNewRow,
     onManualLine: setManualLine,
     onDelLine: delLine,
     onAddLine: addLine,
@@ -3391,6 +3424,7 @@ export default function DocumentPage() {
     // Resolve a line's chosen Sales Employee Person ID to a display name for the DETAIL table's
     // "Sales Employee Name" column (GLC/SO). Falls back to the raw ID inside DetailTable when unknown.
     resolveSalesEmp: (id: string) => salesEmps.find((s) => s.personId === id)?.name || undefined,
+    onOpenSplit: doc.module === 'SO' && !locked ? () => setSplitOpen(true) : undefined,
   };
   // The MIRO tabs are read per vendor, so the Tax / Withholding rows show only that vendor's
   // invoices. Rows keep their real position in the header so editing and deleting still hit the
@@ -3532,17 +3566,13 @@ export default function DocumentPage() {
               </ul>
             )}
           </div>
+        ) : doc.module === 'SO' ? (
+          <SoMappingIssues map={map} isMgt={isMgt} onOpenMaster={() => navigate('/master')} />
         ) : (
           <div className="result bad">
             <h3>
               <span className="badge b-fail"><i className="fa-solid fa-xmark" /> Failed</span> {map.errors.length} items not found
             </h3>
-            {isMgt && (
-              <p className="hint">
-                This checks items against SAP-style Master Data and does not block Step 3 — you can still open the Sales
-                Order and review it before sending to Zoho CRM. The items below still need a match before they can be sent.
-              </p>
-            )}
             <ul>
               {map.errors.map((e, i) => (
                 <li key={i}>
@@ -3861,6 +3891,19 @@ export default function DocumentPage() {
         </div>
       </div>
 
+      {/* Edited after the last mapping run: keep the cards on screen, ask for a re-run. */}
+      {map && mapStale && !locked && (
+        <div className="result warn">
+          <h3>
+            <span className="badge b-warn"><i className="fa-solid fa-triangle-exclamation" /> Data changed</span>
+            The document was edited after the last mapping. Re-run mapping to update the results before Step 3.
+          </h3>
+          <button className="btn primary sm" onClick={() => runMap(false, undefined, { scroll: false })} disabled={posted || isSplit}>
+            <i className="fa-solid fa-arrows-rotate" /> Re-run Mapping
+          </button>
+        </div>
+      )}
+
       {/* Mapping cards */}
       {map && (
         <MappingCards
@@ -3870,7 +3913,7 @@ export default function DocumentPage() {
           companyCode={companyCode}
           plant={me?.defaultPlant || ''}
           posted={locked}
-          onManualHeader={setManualHeader}
+          onManualHeader={pickHeader}
           onSetSalesArea={setSalesArea}
           onManualLine={setManualLine}
           onQuickAddVendor={quickAddVendor}
@@ -3878,6 +3921,8 @@ export default function DocumentPage() {
           onQuickAddShipTo={quickAddShipTo}
           onQuickAddMaterial={quickAddMaterial}
           onUseSapMaterial={useSapMaterial}
+          onSetLineCharge={setLineCharge}
+          onConfirmLine={confirmNewRow}
           onAddUomRule={addUomRule}
           salesEmployees={salesEmps}
           lineSalesEmpSuggest={lineSalesEmpSuggest}
@@ -3897,7 +3942,9 @@ export default function DocumentPage() {
           onSelectDeal={setSelectedDealId}
           onDealResolved={setResolvedDeal}
           dealItems={resolvedDeal?.items ?? []}
+          dealIsWcd={!!resolvedDeal?.isWcd}
           onUseZohoMaterial={saveZohoMaterial}
+          onPickZohoMaterialForDoc={pickZohoMaterialForDoc}
           detailContent={isMgt && showDetail ? <DetailTable {...detailProps} bare isMgt /> : undefined}
         />
       )}
@@ -4402,8 +4449,9 @@ export default function DocumentPage() {
         <GlItemsTable key={`${glVendor || 'all'}-${glRows.items.length}`} {...glProps} />
       )}
 
-      {/* Chat fix */}
-      {!posted && (
+      {/* Chat fix -- hidden on every locked document (posted, partly posted, split): the chat
+          rewrites header and lines, and on a split parent it used to reopen it for a second send. */}
+      {!locked && (
         <ChatFixCard
           docId={doc.docId}
           history={matchChatLog.length ? [...chatHistory, ...matchChatLog] : chatHistory}
@@ -4416,7 +4464,7 @@ export default function DocumentPage() {
         />
       )}
 
-      {isMgt && map && !isSplit && (
+      {isMgt && map && !mapStale && !isSplit && (
         <ZohoSalesOrderStep
           ref={zohoStepRef}
           doc={doc}
@@ -4434,10 +4482,11 @@ export default function DocumentPage() {
             showToast('Saved the CustomerMaterial from Zoho — it will be used for this Sales Order');
           }}
           onPosted={setDoc}
+          onGroupShipTo={setGroupShipTo}
         />
       )}
 
-      {!isMgt && doc.module === 'SO' && map && !isSplit && (
+      {!isMgt && doc.module === 'SO' && map && !mapStale && !isSplit && (
         <SapSalesOrderStep
           ref={sapStepRef}
           doc={doc}
@@ -4445,6 +4494,27 @@ export default function DocumentPage() {
           salesOrg={salesOrg}
           posted={posted}
           onPosted={setDoc}
+          onGroupShipTo={setGroupShipTo}
+          onVatModeChange={setVatMode}
+          onFreightSplitChange={setFreightSplit}
+          salesEmployees={salesEmps}
+          uomRules={masters?.uoms || []}
+          onFixLineUnit={fixLineUnit}
+        />
+      )}
+
+      {splitOpen && doc.module === 'SO' && !locked && (
+        <SoSplitBoard
+          doc={doc}
+          skipCharges={!isMgt}
+          headerDate={String(doc.header.deliveryDate || '')}
+          shipToOptions={splitShipTos.options}
+          shipToLoading={splitShipTos.loading}
+          shipToError={splitShipTos.error}
+          docShipToLabel={[map?.header.shipTo?.code, map?.header.shipTo?.text].filter((x) => String(x || '').trim()).join(' — ')}
+          canPickShipTo={!!map?.header.customer?.code}
+          onClose={() => setSplitOpen(false)}
+          onSave={saveSplit}
         />
       )}
 
@@ -4460,7 +4530,7 @@ export default function DocumentPage() {
             <button
               className="btn success"
               onClick={() => zohoStepRef.current?.open()}
-              disabled={!(map && !posted && !isSplit)}
+              disabled={!(map && !mapStale && !posted && !isSplit)}
             >
               ⎋ Step 3 · Review Sales Order
             </button>
@@ -4472,7 +4542,7 @@ export default function DocumentPage() {
             <button
               className="btn success"
               onClick={() => sapStepRef.current?.open()}
-              disabled={!(map && map.pass && !posted && !isSplit)}
+              disabled={!(map && !mapStale && map.pass && !posted && !isSplit)}
             >
               ⎋ Step 3 · Review and send to SAP
             </button>
@@ -4480,14 +4550,19 @@ export default function DocumentPage() {
           {!isMgt && doc.module !== 'SO' && (
             <button
               className="btn success"
+<<<<<<< HEAD
               onClick={openPostReview}
               disabled={!(map && map.pass && !posted && !isSplit) || savingRecal}
+=======
+              onClick={() => setPostOpen(true)}
+              disabled={!(map && !mapStale && map.pass && !posted && !isSplit)}
+>>>>>>> develop-mgt
             >
               ⎋ Step 3 · Review and send to SAP
             </button>
           )}
           {!isMgt && doc.module !== 'SO' && (
-            <button className="btn" onClick={openPayload} disabled={!(map && map.pass)}>
+            <button className="btn" onClick={openPayload} disabled={!(map && !mapStale && map.pass)}>
               {'{}'} View Payload
             </button>
           )}
@@ -4499,7 +4574,9 @@ export default function DocumentPage() {
           )}
           <div style={{ flex: 1 }} />
           <span className="hint">
-            {isSplit
+            {map && mapStale && !locked
+              ? 'Data changed — run Step 2 (Data Mapping) again before Step 3'
+              : isSplit
               ? 'This document has been split into other Sales Orders'
               : posted
                 ? isMgt

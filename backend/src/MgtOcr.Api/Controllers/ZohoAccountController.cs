@@ -1,5 +1,9 @@
+using MgtOcr.Core;
+using MgtOcr.Core.Auth;
+using MgtOcr.Core.Config;
 using MgtOcr.Zoho;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
 
 namespace MgtOcr.Api.Controllers;
 
@@ -9,8 +13,35 @@ namespace MgtOcr.Api.Controllers;
 // GET /api/zoho/account?name=oriental          (fallback — contains match)
 [ApiController]
 [Route("api/zoho")]
-public class ZohoAccountController(ZohoAccountClient client, ZohoClient zoho, ZohoDealClient deals) : ControllerBase
+public class ZohoAccountController(ZohoAccountClient client, ZohoClient zoho, ZohoDealClient deals, ZohoQuoteClient quotes, ZohoMaterialClient materials, ZohoLastPriceClient lastPrices,
+    ICurrentUserAccessor currentUser, AppConfig config, MgtOcr.Data.UserRepository userRepo) : ControllerBase, IAsyncActionFilter
 {
+    // Zoho CRM is MGT's system (12 Oct 2026): a user of another company (GLC) gets 403 here instead
+    // of MGT's accounts and deals. Admin and a user with no company on file are left unfiltered,
+    // the same way CompanyScope treats them everywhere else.
+    [NonAction]
+    public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next)
+    {
+        var user = await currentUser.RequireAsync(context.HttpContext.RequestAborted);
+        var scope = CompanyScope.For(user, config);
+        if (scope.Length > 0
+            && !string.Equals(config.CompanyForSalesOrg(scope)?.Name, "MGT", StringComparison.OrdinalIgnoreCase))
+            throw new HttpApiException(403, "Zoho CRM lookups are available to MGT users only");
+        await next();
+    }
+
+    // GET /api/zoho/sales — the Sales list for the owner of a NEW Deal (12 Nov 2026): active users of
+    // Sales Organization 1000 (MGT) from MGT_Datawarehouse.dbo.Ms_User, English name (FullName) +
+    // Email. On Send the Zoho user is found by Email, then by name (ZohoSalesOrderController).
+    public const string MgtSalesOrg = "1000";
+
+    [HttpGet("sales")]
+    public async Task<IActionResult> Sales()
+    {
+        var sales = await userRepo.GetSalesUsersAsync(MgtSalesOrg, HttpContext.RequestAborted);
+        return Ok(new { count = sales.Count, sales });
+    }
+
     [HttpGet("account/by-code/{code}")]
     public async Task<IActionResult> FindByCode(string code)
     {
@@ -122,7 +153,7 @@ public class ZohoAccountController(ZohoAccountClient client, ZohoClient zoho, Zo
     [HttpGet("deals/by-account-code/{code}")]
     public async Task<IActionResult> GetDealsByAccountCode(string code)
     {
-        var found = await deals.FindOpenDealsByAccountCodeAsync(code);
+        var found = await deals.FindOpenDealsByAccountCodeAsync(code, onlyOpenDraft: true);
         return Ok(new { count = found.Count, deals = found });
     }
 
@@ -138,6 +169,72 @@ public class ZohoAccountController(ZohoAccountClient client, ZohoClient zoho, Zo
             return BadRequest(new { detail = "Provide 'q'" });
         var found = await deals.SearchByNameAsync(q, top);
         return Ok(new { count = found.Count, deals = found });
+    }
+
+    // GET /api/zoho/quotes/by-no/{no} — one Quote by its Quote No. (e.g. 1QT0000266) with its Deal's
+    // id: a customer PO may quote Megachem's own Quote No., which then tells the page which Deal the
+    // PO belongs to (27 Oct 2026).
+    [HttpGet("quotes/by-no/{no}")]
+    public async Task<IActionResult> GetQuoteByNo(string no)
+    {
+        var q = await quotes.FindByNoAsync(no);
+        return q is { } x
+            ? Ok(new { id = x.Id, quoteNo = x.QuoteNo, stage = x.Stage, dealId = x.DealId })
+            : NotFound(new { detail = "No single Zoho Quote has this Quote No." });
+    }
+
+    // GET /api/zoho/materials/search?q=... — Zoho Materials by code or name, for a line of a document
+    // with no Deal or a non-WCD Deal (27 Oct 2026).
+    [HttpGet("materials/search")]
+    public async Task<IActionResult> SearchMaterials([FromQuery] string q, [FromQuery] int top = 30)
+    {
+        if (string.IsNullOrWhiteSpace(q))
+            return BadRequest(new { detail = "Provide 'q'" });
+        var found = await materials.SearchAsync(q, Math.Clamp(top, 1, 100));
+        return Ok(new { count = found.Count, materials = found });
+    }
+
+    // POST /api/zoho/materials/names { codes: [...] } -> { names: { code: Material Name } } — Zoho
+    // Material Names for the Unit Conversion master's Material dropdown (MGT, 12 Nov 2026).
+    public record MaterialNamesRequest(List<string>? Codes);
+
+    [HttpPost("materials/names")]
+    public async Task<IActionResult> MaterialNames([FromBody] MaterialNamesRequest body)
+    {
+        var codes = (body?.Codes ?? []).Take(2000).ToList();
+        if (codes.Count == 0) return Ok(new { names = new Dictionary<string, string>() });
+        var names = await materials.GetNamesByCodesAsync(codes);
+        return Ok(new { names });
+    }
+
+    // GET /api/zoho/last-prices?account=1000939&codes=A,B — this customer's last price per Material
+    // Code from Zoho's Last Prices module, for the Material card (29 Oct 2026).
+    [HttpGet("last-prices")]
+    public async Task<IActionResult> GetLastPrices([FromQuery] string account, [FromQuery] string codes)
+    {
+        if (string.IsNullOrWhiteSpace(account) || string.IsNullOrWhiteSpace(codes))
+            return BadRequest(new { detail = "Provide 'account' and 'codes'" });
+        var list = codes.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Take(50);
+        var found = await lastPrices.FindForAccountAsync(account, list);
+        return Ok(new { prices = found.Values });
+    }
+
+    // GET /api/zoho/web-links — where a Deal opens in the Zoho CRM web screens (27 Oct 2026):
+    // dealBase + the Deal's record id. Deals are the "Potentials" tab in Zoho's own URLs.
+    [HttpGet("web-links")]
+    public async Task<IActionResult> GetWebLinks()
+    {
+        var baseUrl = await zoho.GetWebBaseUrlAsync();
+        return Ok(new { dealBase = $"{baseUrl}/tab/Potentials/" });
+    }
+
+    // GET /api/zoho/deals/{id}/detail — every filled field of one Deal (Zoho's own labels) plus its
+    // Deal Items table, for the Deal detail popup (29 Oct 2026).
+    [HttpGet("deals/{id}/detail")]
+    public async Task<IActionResult> GetDealDetail(string id)
+    {
+        var detail = await deals.GetDetailAsync(id);
+        return detail is null ? NotFound(new { detail = "Deal not found" }) : Ok(detail);
     }
 
     // GET /api/zoho/deals/{id} — one Deal by its Zoho record id (with Deal Items), used to

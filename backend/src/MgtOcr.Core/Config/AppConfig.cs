@@ -128,6 +128,10 @@ public class AppConfig
     // (SalesOrderImportJob.BuildCreateBody) keeps this in config for exactly the same reason —
     // the user isn't 100% sure ZPR0 is fixed for every case, so it's a setting, not a literal.
     public string SapSalesOrderPriceConditionType { get; init; } = "ZPR0";
+    // Header freight condition for GLC Sales Orders (Sap:SalesOrder:FreightConditionType): a PO's
+    // shipping-charge line (SHIPPING / ค่าขนส่ง) is sent as this amount on the order header, shown
+    // by SAP as "Freight" (15 Oct 2026). Blank = freight is not sent at all.
+    public string SapSalesOrderFreightConditionType { get; init; } = "ZFHD";
 
     // Item Note 1 (SD item long text) sent per Sales Order line via the to_Text
     // navigation. LongTextID = the SAP text ID configured for "Item Note 1"
@@ -253,6 +257,10 @@ public class AppConfig
     // any shared environment, same as SapPassword/LocalAuthSigningKey.
     public string ZohoAccountsUrl { get; init; } = "https://accounts.zoho.com";
     public string ZohoApiDomain { get; init; } = "https://www.zohoapis.com";
+    // Base address of the Zoho CRM web screens for "Open in Zoho" links, e.g.
+    // https://crmsandbox.zoho.com/crm/sandboxf4 (sandbox) or https://crm.zoho.com/crm/org12345678
+    // (prod). Blank = worked out from ApiDomain + GET /crm/v8/org (ZohoClient.GetWebBaseUrlAsync).
+    public string ZohoWebUrl { get; init; } = "";
     public string ZohoClientId { get; init; } = "";
     public string ZohoClientSecret { get; init; } = "";
     public string ZohoRefreshToken { get; init; } = "";
@@ -375,9 +383,19 @@ public sealed record SharePointTarget(
     string DriveId = "",
     string RootFolder = "OCR",
     string SiteUrl = "",          // informational only (shown on the admin test page)
-    // Folder order. false (MGT): {Root}/{subPath}/{yyyy}/{MM}/file. true (GLC, per Megachem 2 Oct
-    // 2026): {Root}/{yyyy}/{MM}/{subPath}/file - year and month first, then the customer folder.
-    bool DateFirst = false)
+    // Folder order. false (MGT): {Root}/{subPath}/{year}/{MM}/file. true (GLC, per Megachem 2 Oct
+    // 2026): {Root}/{year}/{MM}/{subPath}/file - year and month first, then the customer folder.
+    bool DateFirst = false,
+    // Name of the year folder; "{yyyy}" is replaced by the year. Not set: MGT = "PO.{yyyy}"
+    // (Megachem, 11 Nov 2026: Data/Customer PO Template/{Sales}/{Code}_{Name}/PO.2026/{PO}_{yyMMdd}.pdf),
+    // other companies = "{yyyy}".
+    string? YearFolder = null,
+    // Month folder under the year. Not set: MGT = no month folder (year only), others = yes.
+    bool? MonthFolder = null)
 {
+    private bool IsMgt => string.Equals(Company?.Trim(), "MGT", StringComparison.OrdinalIgnoreCase);
+    public string YearFolderOrDefault => string.IsNullOrWhiteSpace(YearFolder) ? (IsMgt ? "PO.{yyyy}" : "{yyyy}") : YearFolder;
+    public bool MonthFolderOrDefault => MonthFolder ?? !IsMgt;
+
     public bool IsUsable => TenantId != "" && ClientId != "" && ClientSecret != "" && DriveId != "";
 }

@@ -1,6 +1,10 @@
+<<<<<<< HEAD
 import { useCallback, useRef, useState, type SetStateAction } from 'react';
+=======
+import { useCallback, useEffect, useRef, useState } from 'react';
+>>>>>>> develop-mgt
 import { useAppState } from '../../../state/AppState';
-import { mapDocument, type DocModel, type MapResult } from '../../../api/documents';
+import { mapDocument, type DocModel, type MapEntry, type MapResult } from '../../../api/documents';
 import { num } from '../../../utils/format';
 import { fillTaxBaseAndRate, taxRateForRow } from '../../../utils/invoiceRecal';
 import { WHT_CODE_RATE } from '../../../constants/fields';
@@ -40,13 +44,19 @@ export function useDocumentEditor(user: string) {
   }, []);
   const [map, setMap] = useState<MapResult | null>(null);
   const [failed, setFailed] = useState(false);
-  const manual = useRef<{ header: Record<string, string>; lines: Record<number, string> }>({
+  // true = the document was edited after the last mapping run. The last result stays on screen
+  // (it used to be wiped with setMap(null), which collapsed the Mapping cards and made the page
+  // jump up on every keystroke / Add Row); the page shows a "re-run mapping" banner and blocks
+  // Step 3 until runMap() succeeds again, so a stale result can never be sent.
+  const [mapStale, setMapStale] = useState(false);
+  useEffect(() => { if (!map) setMapStale(false); }, [map]);
+  const manual = useRef<{ header: Record<string, string>; lines: Record<string, string> }>({
     header: {},
     lines: {},
   });
 
   const runMap = useCallback(
-    async (silent: boolean, forDoc?: DocModel) => {
+    async (silent: boolean, forDoc?: DocModel, opts?: { scroll?: boolean }) => {
       const d = forDoc || doc;
       if (!d) return;
       const res = await guard(() =>
@@ -64,6 +74,7 @@ export function useDocumentEditor(user: string) {
           sapInvoices: res.document.sapInvoices ?? current.sapInvoices,
         } : res.document);
         setMap(res);
+        setMapStale(false);
         if (!silent) {
           showToast(
             res.pass
@@ -71,7 +82,9 @@ export function useDocumentEditor(user: string) {
               : 'Still incomplete: ' + res.errors.length + ' item(s) — please review and select data',
             res.pass ? 'success' : 'info',
           );
-          document.querySelector('.content')?.scrollTo({ top: 0, behavior: 'smooth' }); window.scrollTo({ top: 0, behavior: 'smooth' });
+          if (opts?.scroll !== false) {
+            document.querySelector('.content')?.scrollTo({ top: 0, behavior: 'smooth' }); window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
         }
       }
       return res;
@@ -80,9 +93,13 @@ export function useDocumentEditor(user: string) {
   );
 
   // ---- editing handlers ----
-  const patchDoc = (fn: (d: DocModel) => DocModel) => {
+  // fixMapLines keeps the last result's per-line rows aligned with doc.lines when a line is
+  // removed (cards/tables index map.lines[i] by document line). An added line needs nothing: it has
+  // no row yet and the cards/tables already show it as "Pending Mapping".
+  const patchDoc = (fn: (d: DocModel) => DocModel, fixMapLines?: (lines: MapEntry[]) => MapEntry[]) => {
     setDoc((prev) => (prev ? fn(prev) : prev));
-    setMap(null);
+    if (fixMapLines) setMap((m) => (m ? { ...m, lines: fixMapLines(m.lines || []) } : m));
+    setMapStale(true);
   };
   const editHeader = (k: string, v: string) =>
     patchDoc((d) => ({ ...d, header: { ...d.header, [k]: v } }));
@@ -110,7 +127,10 @@ export function useDocumentEditor(user: string) {
       ],
     }));
   const delLine = (i: number) =>
-    patchDoc((d) => ({ ...d, lines: d.lines.filter((_l, j) => j !== i) }));
+    patchDoc(
+      (d) => ({ ...d, lines: d.lines.filter((_l, j) => j !== i) }),
+      (lines) => lines.filter((_l, j) => j !== i),
+    );
 
   const editGlItem = (i: number, k: string, v: string) =>
     setDoc((d) => {
@@ -197,8 +217,19 @@ export function useDocumentEditor(user: string) {
       return { ...d, header: { ...d.header, whtItems: items } };
     });
 
-  const setManualLine = (i: number, v: string) => {
-    manual.current.lines[i] = v;
+  // A line's manual material pick is keyed by its item number ("item:10"), not its row index, so
+  // deleting a line above it can't move the pick onto another line (the backend reads both keys).
+  const manualLineKey = (i: number, d: DocModel | null = doc) => {
+    const itemNo = d?.lines?.[i]?.itemNo;
+    return itemNo != null && String(itemNo) !== '' ? `item:${itemNo}` : String(i);
+  };
+  // `label` (optional): the name to show for a code that has no Master Mapping row -- an MGT
+  // Material picked for this document only (the engine reads it as "label:<key>").
+  const setManualLine = (i: number, v: string, label?: string) => {
+    const key = manualLineKey(i);
+    manual.current.lines[key] = v;
+    if (label) manual.current.lines[`label:${key}`] = label;
+    else delete manual.current.lines[`label:${key}`];
     runMap(true);
   };
 
@@ -207,6 +238,7 @@ export function useDocumentEditor(user: string) {
     setDoc,
     map,
     setMap,
+    mapStale,
     failed,
     setFailed,
     manual,
@@ -227,5 +259,6 @@ export function useDocumentEditor(user: string) {
     addWhtItem,
     delWhtItem,
     setManualLine,
+    manualLineKey,
   };
 }

@@ -16,15 +16,25 @@ public static partial class VisionPrompt
     /// <param name="salesOrg">The company the document is filed under — "1000" MGT, "2000" GLC.
     /// Anything else (including empty) reads as GLC, which is how every document behaved before
     /// MGT came into scope.</param>
+<<<<<<< HEAD
     /// <param name="apDocCategory">The Document Type picked on import. "INVENTORY_PO" means the
     /// invoice is keyed against the purchase order, so the goods page is what gets read.</param>
     public static string Build(string module, string mode = "image", string salesOrg = "", string apDocCategory = "")
+=======
+    // The SO lines' itemNote entry in the schema below (leading comma included), so it can be cut
+    // out for GLC whatever the source file's line endings are.
+    [GeneratedRegex(@",\s*""itemNote"":\s*""[^""]*""")]
+    private static partial Regex SoItemNoteField();
+
+    public static string Build(string module, string mode = "image", string salesOrg = "")
+>>>>>>> develop-mgt
     {
         string fields = module == "SO" ? """
         {
           "header": {
             "docType": "ประเภทเอกสาร เช่น PURCHASE ORDER",
             "poNo": "เลขที่ใบสั่งซื้อของลูกค้า",
+            "quoteRef": "เลขที่ใบเสนอราคา (Quotation / Quote No. / Ref. Quotation) ที่ใบสั่งซื้อนี้อ้างถึง ถ้ามี เช่น 1QT0000266 หากไม่มีให้ใส่สตริงว่าง",
             "poDate": "วันที่เอกสาร รูปแบบ YYYY-MM-DD",
             "customerName": "ชื่อลูกค้า (นิติบุคคลที่ออกใบสั่งซื้อ ไม่ใช่บริษัทผู้ขาย/ผู้รับเอกสาร)",
             "customerTaxId": "เลขทะเบียนนิติบุคคล/ผู้เสียภาษี 13 หลักของลูกค้า",
@@ -80,6 +90,11 @@ public static partial class VisionPrompt
                      "baseAmount": 0}]
         }
         """;
+        // GLC Sales Orders (explicit 2000 stamp only): Item Note 1 is typed by the CS, never read from
+        // the PO (26 Oct 2026), so the field is not asked for at all. ExtConversion still drops any
+        // itemNote that comes back regardless — this only saves the model the work.
+        if (module == "SO" && salesOrg.Trim() == CompanyRules.GlcSalesOrg)
+            fields = SoItemNoteField().Replace(fields, "");
 
         var intro = mode == "image"
             ? "อ่านเอกสารในภาพนี้ (ใบกำกับภาษี/ใบแจ้งหนี้/ใบสั่งซื้อภาษาไทยหรืออังกฤษ) แล้วดึงข้อมูลออกมา\n"
@@ -98,6 +113,10 @@ public static partial class VisionPrompt
             "- customerAddress คือที่อยู่ของลูกค้าเอง (สำหรับออกเอกสาร/ใบกำกับภาษี) ส่วน shipToAddress คือที่อยู่ปลายทางจัดส่งสินค้าเท่านั้น " +
             "ถ้าเอกสารมีที่อยู่เดียวไม่ได้แยกที่อยู่จัดส่งไว้ต่างหาก ให้ใส่ในช่อง customerAddress อย่างเดียว อย่าเติมซ้ำใน shipToAddress\n" +
             "- ตรวจสอบผลรวม: subTotal + vatAmount ควรใกล้เคียง totalAmount\n" +
+            (module == "SO"
+                ? "- lines ต้องมี 1 รายการต่อ 1 แถวในตารางสินค้าของเอกสาร ตามลำดับเดิม ถ้าสินค้าชื่อ/รหัสเดียวกันปรากฏหลายแถว " +
+                  "(เช่น คนละวันส่ง คนละจำนวน หรือคนละราคา) ให้แยกเป็นคนละรายการ ห้ามรวมกันและห้ามตัดแถวที่ซ้ำทิ้ง\n"
+                : "") +
             "- ค่าที่เป็นข้อความทุกช่อง (docType, branch, paymentTerms, desc ของรายการ ฯลฯ) ให้ตอบเป็นภาษาอังกฤษเสมอ " +
             "ถ้าเอกสารเขียนเป็นภาษาไทยหรือภาษาอื่น ให้แปลเป็นอังกฤษ เช่น สำนักงานใหญ่ = Head Office, สาขา 1 = Branch 1, " +
             "30 วัน = 30 days, ใบแจ้งหนี้/ใบวางบิล = Invoice, ใบกำกับภาษี = Tax Invoice, ใบเสร็จรับเงิน = Receipt, " +
@@ -798,7 +817,10 @@ public static partial class VisionPrompt
         // Several FORMs (one per PO) list the same cost rows, and Finance wants one line per cost:
         // merge rows with the same description and vendor by adding the amounts. Tax rows stay per
         // invoice — they are reported individually.
-        for (var i = 0; i < lines.Count; i++)
+        // Liability documents only: on a Sales Order (customer PO) the same product can appear on
+        // several rows on purpose (different delivery dates, quantities or prices), and merging
+        // them collapsed those rows into one with Qty 1 (3 Nov 2026).
+        for (var i = 0; module != "SO" && i < lines.Count; i++)
         {
             var l = lines[i];
             if (l.ExtCode is "WHT" or "VAT" or "DUTY") continue;

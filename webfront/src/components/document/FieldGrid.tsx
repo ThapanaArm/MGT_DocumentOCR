@@ -1,8 +1,15 @@
 import { fmtAmt, num } from '../../utils/format';
 import type { FieldDef } from '../../constants/fields';
+import DateInput, { toIsoDate } from '../common/DateInput';
 
+<<<<<<< HEAD
 /* Renders a grid of header fields. `numeric` switches to the
+=======
+/* Renders a grid of header fields (text, select, checkbox or date). `numeric` switches to the
+>>>>>>> develop-mgt
    0,000.## amount formatting used by the totals blocks (raw on focus). */
+
+
 export default function FieldGrid({
   fields,
   values,
@@ -55,6 +62,7 @@ export default function FieldGrid({
                 />
               </div>
             ) : type === 'date' ? (
+<<<<<<< HEAD
               <div className="field-date">
                 <input
                   type="text"
@@ -81,6 +89,15 @@ export default function FieldGrid({
                   </span>
                 )}
               </div>
+=======
+              // The app's one date field: shown dd/MM/yyyy in English, stored/sent as YYYY-MM-DD.
+              <>
+                <DateInput value={raw == null ? '' : String(raw)} disabled={posted} onChange={(v) => onEdit(k, v)} ariaLabel={label} />
+                {toIsoDate(raw) === null && (
+                  <small className="hint">Read from document: "{String(raw)}" — pick the date</small>
+                )}
+              </>
+>>>>>>> develop-mgt
             ) : numeric ? (
               <input
                 type="text"

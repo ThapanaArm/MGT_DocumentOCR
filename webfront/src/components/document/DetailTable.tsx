@@ -6,6 +6,7 @@ import type { MastersData } from '../../api/masters';
 import { PO_LINE_EXTRA_FIELDS, isDutyRow } from '../../constants/fields';
 import MaterialSearchSelect from './MaterialSearchSelect';
 import UomPicker from '../common/UomPicker';
+import DateInput from '../common/DateInput';
 import { useSapUnits } from '../../hooks/useSapUnits';
 
 /* Ports the DETAIL lines table from docHtml() incl. uomCell()/lineExtraCount(). */
@@ -138,6 +139,9 @@ interface Props {
    *  onEditLineExtra only changes the page's in-memory copy, and SAP/Zoho Send read the STORED
    *  document, so without this an edited note was never saved (lost on refresh, never sent). */
   onCommitLineExtra?: () => void;
+  /** Confirm a row added after the last mapping run (Add Row): runs the mapping again so the new
+   *  row gets matched, without scrolling the page. */
+  onConfirmLine?: () => void;
   onManualLine: (i: number, value: string) => void;
   onDelLine: (i: number) => void;
   onAddLine: () => void;
@@ -152,6 +156,8 @@ interface Props {
    *  name for the "Sales Employee Name" column. Returns undefined when the ID isn't in the pick
    *  list (then the raw ID is shown). Omitted for non-SO / MGT call sites. */
   resolveSalesEmp?: (personId: string) => string | undefined;
+  /** SO: opens the "Split Sales Order" board (drag items into separate Sales Orders). */
+  onOpenSplit?: () => void;
   bare?: boolean; // render without the outer .card wrapper (for use inside a tabbed card)
   /** F01: this table checks OCR lines against shared Master Data (materials/UoM rules) — for the
    *  SAP/GLC path that master data IS the SAP material master, but for MGT the actual Sales Order
@@ -170,6 +176,7 @@ export default function DetailTable({
   onEditLine,
   onEditLineExtra,
   onCommitLineExtra,
+  onConfirmLine,
   onManualLine,
   onDelLine,
   onAddLine,
@@ -179,6 +186,7 @@ export default function DetailTable({
   vendorFilter = '',
   onVendorFilter,
   resolveSalesEmp,
+  onOpenSplit,
   bare,
   isMgt,
 }: Props) {
@@ -189,6 +197,15 @@ export default function DetailTable({
     extraDirty.current = false;
     onCommitLineExtra?.();
   };
+  // A date picked from the calendar has no blur of its own: save once the edited lines are back in
+  // the props (the save reads the document as of that render).
+  const commitAfterRender = useRef(false);
+  useEffect(() => {
+    if (!commitAfterRender.current) return;
+    commitAfterRender.current = false;
+    commitExtra();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc.lines]);
   // SO documents match Material through ocr.CustomerMaterial, not the (deprecated for SO) generic
   // ocr.Material master -- same source, same cross-customer-borrow ordering and label format the
   // "Material — Row N" card in MappingCards.tsx uses. Before this fix, this table pulled its
@@ -255,7 +272,12 @@ export default function DetailTable({
   const showVendor = doc.module === 'AP' || doc.module === 'II';
   const showPoExtra = doc.module === 'AP';
   const showSoExtra = doc.module === 'SO';
+<<<<<<< HEAD
   const extraCols = (showPoExtra ? 1 : 0) + (showSoExtra ? 3 : 0) + (showVendor ? 2 : 0);
+=======
+  const showSalesEmployee = showSoExtra && !isMgt;
+  const extraCols = (showPoExtra ? 1 : 0) + (showSoExtra ? 3 : 0) + (showSalesEmployee ? 1 : 0) + (showVendor ? 1 : 0);
+>>>>>>> develop-mgt
   // Withholding tax is not part of what is billed — it is deducted at payment — so the footer
   // total leaves those rows out (they stay in the table as a record). The total also follows the
   // vendor lookup, so filtering by a vendor shows exactly what that vendor's MIRO run is worth.
@@ -276,9 +298,16 @@ export default function DetailTable({
   ) => <NumCell value={value} posted={posted} onInput={onInput} />;
 
   const addBtn = !posted ? (
-    <button className="btn sm" onClick={onAddLine}>
-      + Add Row
-    </button>
+    <div className="row" style={{ gap: 8 }}>
+      {showSoExtra && onOpenSplit && (
+        <button className="btn sm" onClick={onOpenSplit} title="Split the items into separate Sales Orders">
+          <i className="fa-solid fa-code-branch" /> Split Sales Order
+        </button>
+      )}
+      <button className="btn sm" onClick={onAddLine}>
+        + Add Row
+      </button>
+    </div>
   ) : null;
 
   return (
@@ -326,6 +355,11 @@ export default function DetailTable({
             <thead>
               <tr>
                 <th style={{ width: 54 }}>Item</th>
+                {showSoExtra && (
+                  <th style={{ minWidth: 92 }} title="Which Sales Order this item goes on — change it with Split Sales Order">
+                    Split SO
+                  </th>
+                )}
                 <th style={{ width: 150 }}>Item Code (Partner)</th>
                 {showVendor && <th style={{ width: 110 }}>Vendor</th>}
                 {/* MGT: the supplier invoice that bills the row — one SAP document per invoice. */}
@@ -341,8 +375,9 @@ export default function DetailTable({
                 {showPoExtra && <th style={{ width: 120 }}>PO Detail</th>}
                 {showSoExtra && (
                   <>
-                    <th style={{ minWidth: 160 }}>Sales Employee Name</th>
+                    {showSalesEmployee && <th style={{ minWidth: 160 }}>Sales Employee Name</th>}
                     <th style={{ minWidth: 140 }}>Delivery Date</th>
+
                     <th style={{ minWidth: 220 }}>Item Note 1</th>
                   </>
                 )}
@@ -358,6 +393,22 @@ export default function DetailTable({
                   return (
                     <tr key={i}>
                       <td style={{ textAlign: 'center' }}>{l.itemNo}</td>
+                      {showSoExtra && (
+                        <td style={{ minWidth: 92 }}>
+                          {/* Which Sales Order (SO Group, extra.soGroup; blank = 1) this item goes
+                              on. Changed on the Split Sales Order board, not typed here. */}
+                          {(() => {
+                            const g = Number((l.extra || {}).soGroup) > 0 ? String(Number((l.extra || {}).soGroup)) : '1';
+                            return !posted && onOpenSplit ? (
+                              <button className="badge b-idle" style={{ cursor: 'pointer', border: 0, color: '#000', fontWeight: 700 }} onClick={onOpenSplit} title="Change with Split Sales Order">
+                                SO {g}
+                              </button>
+                            ) : (
+                              <span className="badge b-idle" style={{ color: '#000', fontWeight: 700 }}>SO {g}</span>
+                            );
+                          })()}
+                        </td>
+                      )}
                       <td>
                         {/* "COST" is the read's own tag for a charge off the FORM SHIPPING EXPENSE
                             sheet, not a code the vendor gave us — showing it in a column labelled
@@ -403,7 +454,7 @@ export default function DetailTable({
                       <td>
                         <LineUomCell
                           value={(l.uom ?? '').toString()}
-                          materialCode={(r?.status === 'skip' ? '' : r?.code) || (map ? '' : lastLineCode.current[String(l.itemNo)] || '')}
+                          materialCode={(r?.status === 'skip' || r?.status === 'charge' ? '' : r?.code) || (map ? '' : lastLineCode.current[String(l.itemNo)] || '')}
                           enabled={sapUnitLines}
                           posted={posted}
                           onChange={(v) => onEditLine(i, 'uom', v)}
@@ -417,7 +468,7 @@ export default function DetailTable({
                       >
                         {!map ? (
                           <span className="badge b-idle">Pending Mapping</span>
-                        ) : r?.status === 'skip' ? (
+                        ) : r?.status === 'skip' || r?.status === 'charge' ? (
                           // Landed costs and tax rows have no material of their own — showing the
                           // whole material list here invites picking a product for a customs fee.
                           <span className="hint">{r.method || 'no item to match'}</span>
@@ -437,7 +488,22 @@ export default function DetailTable({
                         <UomCell map={map} i={i} posted={posted} onAddUomRule={onAddUomRule} />
                       </td>
                       <td style={{ whiteSpace: 'nowrap' }}>
+                        {/* Row added after the last mapping run: Confirm maps it (same as Step 2). */}
+                        {map && !r && !posted && onConfirmLine && (() => {
+                          const empty = !String(l.extCode ?? '').trim() && !String(l.desc ?? '').trim();
+                          return (
+                            <button
+                              className="btn primary sm"
+                              onClick={onConfirmLine}
+                              disabled={empty}
+                              title={empty ? 'Enter the item code or description first' : 'Map this new row'}
+                            >
+                              <i className="fa-solid fa-check" /> Confirm
+                            </button>
+                          );
+                        })()}
                         {r &&
+<<<<<<< HEAD
                           (r.status === 'skip' ? (
                             // Three different reasons share the "skip" status, and calling them all
                             // "Delivery cost" was wrong on two of them — a PO's goods line is not a
@@ -449,6 +515,12 @@ export default function DetailTable({
                                   ? 'Tax row'
                                   : 'Delivery cost'}
                             </span>
+=======
+                          (r.status === 'charge' ? (
+                            <span className="badge b-idle"><i className="fa-solid fa-truck" /> Freight</span>
+                          ) : r.status === 'skip' ? (
+                            <span className="badge b-idle">Delivery cost</span>
+>>>>>>> develop-mgt
                           ) : r.status === 'fail' ? (
                             <span className="badge b-fail"><i className="fa-solid fa-xmark" /> Not found</span>
                           ) : r.status === 'manual' ? (
@@ -481,7 +553,7 @@ export default function DetailTable({
                       )}
                       {showSoExtra && (
                         <>
-                          <td style={{ minWidth: 160 }}>
+                          {showSalesEmployee && <td style={{ minWidth: 160 }}>
                             {(() => {
                               // Show the Sales Employee chosen for THIS line. The person is picked
                               // per line in the "Sales Employee — this line" card above (stored as the
@@ -505,20 +577,24 @@ export default function DetailTable({
                                 <span className="hint">—</span>
                               );
                             })()}
-                          </td>
+                          </td>}
                           <td style={{ minWidth: 140 }}>
-                            {/* Delivery Date is a calendar date picker (pick a date instead of typing).
-                                type="date" uses/returns YYYY-MM-DD — the same format stored in
-                                extra.deliveryDate and used by SAP scheduling + the split-by-date grouping.
-                                disabled (not readOnly) when posted, since date inputs ignore readOnly. */}
-                            <input
-                              type="date"
+                            {/* Delivery Date: the app's one date field (English, dd/MM/yyyy shown) -- the value
+                                stays YYYY-MM-DD, as stored in extra.deliveryDate and used by SAP scheduling +
+                                the split-by-date grouping. */}
+                            <DateInput
                               value={(l.extra || {}).deliveryDate || ''}
                               disabled={posted}
-                              onChange={(e) => { extraDirty.current = true; onEditLineExtra(i, 'deliveryDate', e.target.value); }}
-                              onBlur={commitExtra}
+                              width={170}
+                              ariaLabel={`Delivery date, item ${l.itemNo ?? i + 1}`}
+                              onChange={(v) => {
+                                extraDirty.current = true;
+                                commitAfterRender.current = true;
+                                onEditLineExtra(i, 'deliveryDate', v);
+                              }}
                             />
                           </td>
+
                           <td style={{ minWidth: 220 }}>
                             <input
                               value={(l.extra || {}).itemNote1 || ''}
@@ -550,7 +626,11 @@ export default function DetailTable({
             </tbody>
             <tfoot>
               <tr className="totrow">
+<<<<<<< HEAD
                 <td colSpan={5 + (showVendor ? 2 : 0)} style={{ textAlign: 'right' }}>
+=======
+                <td colSpan={5 + (showVendor ? 1 : 0) + (showSoExtra ? 1 : 0)} style={{ textAlign: 'right' }}>
+>>>>>>> develop-mgt
                   Total{' '}
                   <span className="hint" style={{ fontWeight: 400 }}>
                     {vendorFilter
@@ -559,7 +639,11 @@ export default function DetailTable({
                   </span>
                 </td>
                 <td style={{ textAlign: 'right' }}>{fmtAmt(sum)}</td>
+<<<<<<< HEAD
                 <td colSpan={4 + extraCols - (showVendor ? 2 : 0)} />
+=======
+                <td colSpan={4 + extraCols - (showVendor ? 1 : 0) - (showSoExtra ? 1 : 0)} />
+>>>>>>> develop-mgt
               </tr>
             </tfoot>
           </table>

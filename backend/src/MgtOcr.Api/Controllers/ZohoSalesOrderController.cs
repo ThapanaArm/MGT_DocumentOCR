@@ -1,6 +1,7 @@
 using MgtOcr.Api.Auth;
 using MgtOcr.Api.Services;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using MgtOcr.Core;
 using MgtOcr.Core.Auth;
 using MgtOcr.Core.Json;
@@ -37,6 +38,11 @@ public class ZohoSalesOrderController(
     ZohoSalesOrderClient soClient,
     ZohoDealClient dealClient,
     ZohoAccountClient accountClient,
+    ZohoQuoteClient quoteClient,
+    ZohoMaterialClient materialClient,
+    ZohoLastPriceClient lastPriceClient,
+    ZohoClient zohoClient,
+    UserRepository userRepo,
     AppConfig config,
     ICurrentUserAccessor currentUser,
     FileArchiveRepository archive,
@@ -47,6 +53,10 @@ public class ZohoSalesOrderController(
     // tool on a line the automatic code/description match skipped) which of this Deal's own Items
     // is the right one -- Create still only accepts it if it's actually one of deal.Items's own
     // MaterialId values (see Create below), so this can never smuggle in an arbitrary Zoho id.
+    // Deal id the page sends when the document has no Deal (Megachem rule, 27 Oct 2026: no Deal =
+    // not WCD -> the send opens a new Deal first, then a Quote, then the Sales Order).
+    public const string NewDealId = "__new__";
+
     public record LineOverride(string ItemNo, decimal? Quantity, decimal? UnitPrice, string? Unit, string? Description, string? MaterialId);
 
     public record CreateSalesOrderRequest(
@@ -60,7 +70,14 @@ public class ZohoSalesOrderController(
         string? TaxId,
         ZohoShipToInfo? ShipTo,
         List<LineOverride>? Lines,
-        string? Remarks = null);
+        string? Remarks = null,
+        // The person confirmed sending on a Deal whose Account isn't this document's customer
+        // (a Deal picked through the manual name search). See the account check in BuildDefaultsAsync.
+        bool AcceptOtherAccount = false,
+        // Ms_User.UserID of the Sales person CS picked as Owner of a NEW Deal (12 Nov 2026), from the
+        // Sales Organization 1000 list. The Zoho user is found by Email, then English name. Blank =
+        // the customer's Account Owner, as before. Ignored when the document already has a Deal.
+        string? SalesUserId = null);
 
     private record MatchedLine(
         string ItemNo, string? Desc, string? ExtCode, string MaterialId, string? MaterialName,
@@ -117,8 +134,8 @@ public class ZohoSalesOrderController(
             if (!requireConversion)
                 return new(qty, price, docUnit);
             throw new HttpApiException(400,
-                $"ยังไม่ได้บันทึกกฎแปลงหน่วยของ Material {materialCode}: {docUnit} → {targetUnit} " +
-                "กรุณาบันทึก Unit Conversion (UoM) ก่อน View Payload หรือส่งไป Zoho");
+                $"No unit conversion for material {materialCode}: {docUnit} → {targetUnit}. " +
+                "Add it in Master → Unit Conversion (UoM), or set a Conversion Ratio on the Deal item or the Zoho Material, before viewing the payload or sending to Zoho");
         }
 
         if (factor <= 0)
@@ -135,7 +152,8 @@ public class ZohoSalesOrderController(
         string Subject, string? CustomerRef, string? DeliveryDate,
         string? PaymentTerms, string? PaymentCurrency, string? Incoterms, string? TaxId,
         List<MatchedLine> Lines, List<SkippedLine> Skipped,
-        List<Dictionary<string, object?>> UomRules, string SalesOrg, string? Remarks = null);
+        List<Dictionary<string, object?>> UomRules, string SalesOrg, string? Remarks = null, bool NewDeal = false,
+        List<string>? QuoteRefs = null);
 
     private async Task<string> ActorAsync(CancellationToken ct = default) =>
         (await currentUser.RequireAsync(ct)).AuditName;
@@ -153,13 +171,36 @@ public class ZohoSalesOrderController(
     // document-line-to-Deal-Item matching (unaffected by anything the person edits in the
     // preview — a line's MaterialId/MaterialCode/etc always comes from a real matched Deal Item,
     // never from typed-in text, since Product_Name is a required Lookup with no Material search).
-    private async Task<Defaults> BuildDefaultsAsync(int docId, string dealId, bool requireUomConversion = false)
+    private async Task<Defaults> BuildDefaultsAsync(int docId, string dealId, bool requireUomConversion = false,
+        bool enforceDealAccount = false)
     {
         var doc = await repo.GetDocumentAsync(docId);
         if (doc.GetStr("module") != "SO")
             throw new HttpApiException(400, "Only Sales Order documents can be sent to Zoho as a Sales Order");
 
-        var deal = await dealClient.GetByIdAsync(dealId);
+        // Zoho chain Deal -> Quote -> Sales Order (27 Oct 2026). No Deal at all = not WCD: a new Deal
+        // is opened on the document's customer when the person sends (see EnsureDealAsync). Until
+        // then it is a stand-in record with no id, no items and Forecast Status "No".
+        var newDeal = dealId == NewDealId;
+        string? newDealAccountName = null;
+        ZohoDeal? deal;
+        if (newDeal)
+        {
+            var custCode = doc.GetStr("partnerCode").Trim();
+            if (custCode.Length == 0)
+                throw new HttpApiException(400, "Match the customer first — a new Deal is opened on this document's customer");
+            var acc = await accountClient.FindByAccountCodeAsync(custCode)
+                ?? throw new HttpApiException(400, $"Customer {custCode} was not found in Zoho CRM by Account Code — a new Deal cannot be opened");
+            newDealAccountName = acc.AccountName;
+            deal = new ZohoDeal(
+                Id: "", DealName: "",
+                Stage: ZohoDealClient.NewDealStage, AccountId: acc.AccountId, AccountCode: acc.AccountCode ?? custCode,
+                CustomerRef: null, DeliveryDate: null, ClosingDate: null, Items: [], ForecastStatus: "No");
+        }
+        else
+        {
+            deal = await dealClient.GetByIdAsync(dealId);
+        }
         if (deal is null)
             throw new HttpApiException(404, "The selected Deal was not found in Zoho — it may have been deleted, or its stage may have changed");
         if (string.IsNullOrEmpty(deal.AccountId))
@@ -171,8 +212,24 @@ public class ZohoSalesOrderController(
         var incoterms = Exact(accountFields, "Incoterms");
         var taxId = Exact(accountFields, "Tax ID");
 
+        // The Deal must belong to this document's customer (12 Oct 2026). The page could still hold
+        // the previous customer's Deal after the customer changed (lookup failed / still loading), and
+        // the order was then created on the wrong Account. Same Account code passes; another code of
+        // the same company (same Tax ID -- one customer with several Zoho codes) passes too.
+        // Enforced on Create only; the manual Deal search can legitimately pick another Account's
+        // Deal, so the page asks the person to confirm and then sends AcceptOtherAccount.
+        var docCustomer = doc.GetStr("partnerCode").Trim();
+        if (enforceDealAccount && !newDeal && docCustomer.Length > 0 && !string.IsNullOrWhiteSpace(deal.AccountCode)
+            && !string.Equals(deal.AccountCode.Trim(), docCustomer, StringComparison.OrdinalIgnoreCase))
+        {
+            var docTax = Digits(((Dictionary<string, object?>)doc["header"]!).GetStr("customerTaxId"));
+            if (docTax.Length == 0 || docTax != Digits(taxId))
+                throw new HttpApiException(400,
+                    $"Deal \"{deal.DealName}\" belongs to customer {deal.AccountCode}, but this document's customer is {docCustomer} — pick a Deal of this customer, or confirm sending on this Deal");
+        }
+
         var header = (Dictionary<string, object?>)doc["header"]!;
-        var salesOrg = header.GetStr("salesOrg");
+        var salesOrg = await DocSalesOrgAsync(docId, doc);
         var companyCode = config.CompanyForSalesOrg(salesOrg)?.CompanyCode ?? salesOrg;
         var masterData = MgtOcr.Core.Mapping.MasterSchema.ForSalesOrg(
             await masterRepo.LoadForMappingAsync("SO", companyCode), companyCode);
@@ -183,33 +240,61 @@ public class ZohoSalesOrderController(
         foreach (var l in lines)
         {
             var itemNo = l.Get("itemNo")?.ToString() ?? "";
-            var lineCode = l.GetStr("materialCode");
             var desc = l.GetStr("desc");
             var extCode = l.GetStr("extCode");
-
-            // Same match order as the frontend's ZohoDealCard: matched local Material code first
-            // (exact, case-insensitive), else a fuzzy substring match on the description. This is
-            // deliberately a cheap/strict rule, not a fuzzy-similarity score — real OCR'd
-            // descriptions (CAS numbers, remarks, requestor codes tacked on) routinely don't
-            // literally contain the Deal Item's own material name or vice versa, so a line this
-            // misses is expected to fall to "skipped" and get resolved by the AI-assisted
-            // suggestion tool (see MappingCards' Ask AI button) rather than a looser string rule
-            // silently guessing which real-world material is meant.
+            var mappedCode = l.GetStr("materialCode");
+            // A line's Material Code (Deal search, Megachem 10 Nov 2026): the code on the PO (OCR/CS,
+            // extCode) or the code mapped by Master Mapping / CS (materialCode) -- either may be the
+            // Zoho Material Code. The PO code is tried first, then the mapped one, the same as the
+            // page's Deal search (MappingCards lineCodes). Names/descriptions never substitute a
+            // differently coded item. Several PO rows of one material (e.g. different delivery dates)
+            // all use the same Deal item.
+            var codes = new[] { extCode, mappedCode }
+                .Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var lineCode = codes.FirstOrDefault() ?? "";
             ZohoDealItem? item = null;
-            if (!string.IsNullOrEmpty(lineCode))
-                item = deal.Items.FirstOrDefault(it =>
-                    !string.IsNullOrEmpty(it.MaterialCode) && string.Equals(it.MaterialCode, lineCode, StringComparison.OrdinalIgnoreCase));
-            if (item is null && !string.IsNullOrEmpty(desc))
+            foreach (var code in codes)
             {
-                var d = desc.ToLowerInvariant();
                 item = deal.Items.FirstOrDefault(it =>
-                    (!string.IsNullOrEmpty(it.MaterialName) && (it.MaterialName.ToLowerInvariant().Contains(d) || d.Contains(it.MaterialName.ToLowerInvariant())))
-                    || (!string.IsNullOrEmpty(it.MaterialDescription) && (it.MaterialDescription.ToLowerInvariant().Contains(d) || d.Contains(it.MaterialDescription.ToLowerInvariant()))));
+                    !string.IsNullOrEmpty(it.MaterialCode) && string.Equals(it.MaterialCode, code, StringComparison.OrdinalIgnoreCase));
+                if (item is not null) { lineCode = code; break; }
+            }
+            // Not WCD (Forecast Status No / blank, or a new Deal): a line that is not one of the Deal's
+            // Items is looked up in Zoho Materials by its mapped material code, else the PO code
+            // (Megachem, 27 Oct 2026). A WCD Deal (Forecast Status Yes) still only takes its own items.
+            string? notFound = null;
+            if ((item is null || string.IsNullOrEmpty(item.MaterialId)) && !deal.IsWcd)
+            {
+                if (codes.Count == 0)
+                    notFound = "Not a Deal Item, and no material code is mapped on this line to look up in Zoho";
+                else
+                {
+                    item = null;
+                    var tried = new List<string>();
+                    foreach (var code in codes.OrderByDescending(c => string.Equals(c, mappedCode.Trim(), StringComparison.OrdinalIgnoreCase)))
+                    {
+                        tried.Add(code);
+                        try
+                        {
+                            var m = await materialClient.FindByCodeAsync(code);
+                            if (m is not null) { item = MaterialAsItem(m); lineCode = code; notFound = null; break; }
+                            notFound = $"Not a Deal Item, and material {string.Join(" / ", tried)} was not found in Zoho Materials";
+                        }
+                        catch (Exception e)
+                        {
+                            log.LogWarning(e, "Zoho Materials lookup failed for {Code} (doc {DocId})", code, docId);
+                            notFound = $"Not a Deal Item, and the Zoho Materials lookup for {code} failed";
+                        }
+                    }
+                }
             }
             if (item is null || string.IsNullOrEmpty(item.MaterialId))
             {
-                skipped.Add(new SkippedLine(itemNo, desc, extCode,
-                    item is null ? "No matching Deal Item found for this line" : "The matched Deal Item has no Zoho Material link"));
+                skipped.Add(new SkippedLine(itemNo, desc, extCode, notFound
+                    ?? (item is null
+                        ? (deal.IsWcd ? "No matching Deal Item found for this line (Forecast (WCD) Deal: lines must be items of the Deal)" : "No matching Deal Item found for this line")
+                        : "The matched Deal Item has no Zoho Material link")));
                 continue;
             }
 
@@ -222,7 +307,11 @@ public class ZohoSalesOrderController(
             matched.Add(built);
         }
 
-        var subject = $"{deal.DealName} / Doc#{docId}";
+        if (newDeal && matched.Count > 0)
+            deal = deal with { DealName = ZohoDealClient.BuildDealName(newDealAccountName!, matched.Select(l => l.MaterialCode)) };
+
+        // Subject = the Deal's name only (Megachem, 29 Oct 2026: nothing added -- no "Doc#", no "(1/2)").
+        var subject = deal.DealName;
         if (subject.Length > 50) subject = subject[..50];
 
         // Delivery_Date: same rule as SapPayloadBuilder's RequestedDeliveryDate -- when every line
@@ -236,7 +325,9 @@ public class ZohoSalesOrderController(
             Doc: doc,
             Deal: deal,
             Subject: subject,
-            CustomerRef: header.GetStr("poNo") is { Length: > 0 } poNo ? poNo : deal.CustomerRef,
+            // No PO number on the document -> "-" (Megachem rule 8, same as SAP). The Deal's own
+            // Customer_Ref is another order's PO and must not be reused.
+            CustomerRef: header.GetStr("poNo").Trim() is { Length: > 0 } poNo ? poNo : "-",
             DeliveryDate: deliveryDate,
             PaymentTerms: paymentTerms,
             PaymentCurrency: paymentCurrency,
@@ -246,9 +337,312 @@ public class ZohoSalesOrderController(
             Skipped: skipped,
             UomRules: masterData.Uoms,
             SalesOrg: salesOrg,
-            // The document's Remark -> Zoho Sales Order "Remarks" (Multi Line, Megachem Zoho manual
-            // AO-CRM-UM-2026-003 p.302-303). MGT/Zoho only: GLC/SAP carries notes in Item Note 1.
-            Remarks: header.GetStr("remark") is { Length: > 0 } rm ? rm : null);
+            // Document Remark is reviewed as Description and sent to Zoho's header Description.
+            Remarks: header.GetStr("remark") is { Length: > 0 } remark ? remark : null,
+            NewDeal: newDeal,
+            QuoteRefs: DocQuoteRefs(header, lines));
+    }
+
+    // Megachem Quote numbers the customer's PO refers to (27 Oct 2026): the OCR'd quoteRef plus any
+    // "1QT0000266"-shaped text in the header or the lines.
+    private static List<string> DocQuoteRefs(Dictionary<string, object?> header, List<Dictionary<string, object?>> lines)
+    {
+        var texts = header.Where(kv => kv.Key != "quoteRef").Select(kv => kv.Value as string)
+            .Concat(lines.SelectMany(l => new[]
+            {
+                l.GetStr("desc"), l.GetStr("extCode"), (l.Get("extra") as Dictionary<string, object?>).GetStr("itemNote1"),
+            }));
+        return ZohoQuoteClient.QuoteRefsIn(texts, header.GetStr("quoteRef"));
+    }
+
+    // A Zoho Material used as a Sales Order line source when it isn't one of the Deal's Items
+    // (non-WCD only). Carries the Material's own Unit / Conversion Ratio / Sub Unit, so the line is
+    // converted to and sent in the Unit (Megachem, 29 Oct 2026), the same as a Deal item.
+    private static ZohoDealItem MaterialAsItem(ZohoMaterial m) => new(
+        MaterialName: m.Name, MaterialId: m.Id, MaterialCode: m.Code, MaterialDescription: m.Description,
+        MaterialGroup: m.MaterialGroup, Quantity: null, Unit: m.Unit, ConversionRatio: m.ConversionRatio, SubUnit: m.SubUnit,
+        UnitPrice: null, PriceSubUnit: null, LastPrice: null, TotalAmount: null, ShipVia: null, Stock: null,
+        LeadTimeDays: null, SoCompleted: null, SoCancelled: null);
+
+    // ── Quote step (27 Oct 2026): Deal -> Quote -> Sales Order ─────────────────────────────────
+    private record QuotePlan(ZohoQuote? Quote, string Reason);
+
+    // Which of the Deal's Quotes this document's Sales Order is made from (Megachem, 27 Oct 2026):
+    // 1) a Quote whose Customer Ref is the document's PO no. (items matching wins among several);
+    // 2) no PO match (e.g. a Quote made with "Convert to Quote" before the PO came): the newest Quote
+    //    whose items match the document by the Deal rule (QuoteItemsMatch); 3) none -> a new Quote.
+    private async Task<QuotePlan> PlanQuoteAsync(ZohoDeal deal, string? customerRef, IReadOnlyList<ZohoSalesOrderLine> lines,
+        IReadOnlyList<string>? quoteRefs = null)
+    {
+        var refs = quoteRefs ?? [];
+        var refNote = refs.Count > 0 ? $" (the PO mentions Quote {string.Join(", ", refs)}, which is not on this Deal)" : "";
+        if (string.IsNullOrEmpty(deal.Id)) return new(null, "New Deal — a new Quote will be created" + refNote);
+        // A Quote at Stage "Completed" is finished and never reused (Megachem, 11 Nov 2026); Open and
+        // In Process Quotes are candidates.
+        var quotes = (await quoteClient.FindByDealAsync(deal.Id))
+            .Where(q => !string.Equals((q.Stage ?? "").Trim(), "Completed", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        // 0) The PO quotes Megachem's own Quote No. -- that Quote wins over every other rule.
+        var byNo = quotes.FirstOrDefault(q => refs.Contains((q.QuoteNo ?? "").Trim().ToUpperInvariant()));
+        if (byNo is not null) return new(byNo, $"The PO refers to Quote {byNo.QuoteNo}");
+        if (quotes.Count == 0) return new(null, "The Deal has no open Quote (none, or all Completed) — a new Quote will be created" + refNote);
+        var po = (customerRef ?? "").Trim();
+        var byRef = po.Length > 0 && po != "-"
+            ? quotes.Where(q => string.Equals((q.CustomerRef ?? "").Trim(), po, StringComparison.OrdinalIgnoreCase)).ToList()
+            : new List<ZohoQuote>();
+        var hit = byRef.FirstOrDefault(q => QuoteItemsMatch(q, lines, deal.IsWcd));
+        if (hit is not null) return new(hit, $"Customer Ref {po} and items match");
+        if (byRef.Count > 0) return new(byRef[0], $"Customer Ref {po} matches");
+        hit = quotes.FirstOrDefault(q => QuoteItemsMatch(q, lines, deal.IsWcd));
+        if (hit is not null)
+            return new(hit, deal.IsWcd ? "Items match (Forecast (WCD): materials)" : "Items match (materials and quantities)");
+        return new(null, $"None of the Deal's {quotes.Count} Quote(s) matches this document's Customer Ref or items — a new Quote will be created" + refNote);
+    }
+
+    // Does an existing Quote fit this document? Same rule as picking the Deal (Megachem, 11 Nov 2026):
+    // every document line's material must be on the Quote (the PO may carry only some of the Quote's
+    // items). Forecast (WCD) Deal: materials only, quantities may differ. Not WCD: the quantity per
+    // material must match too (document rows of one material are added up, likewise the Quote's
+    // items -- one item may be split over several delivery dates). Unit prices are not compared.
+    private static bool QuoteItemsMatch(ZohoQuote q, IReadOnlyList<ZohoSalesOrderLine> lines, bool isWcd)
+    {
+        if (lines.Count == 0 || q.Items.Count == 0) return false;
+        var groups = new List<(ZohoSalesOrderLine First, decimal Qty)>();
+        foreach (var l in lines)
+        {
+            if (!q.Items.Any(it => SameMaterial(it, l))) return false;
+            var i = groups.FindIndex(g => SameLineMaterial(g.First, l));
+            if (i < 0) groups.Add((l, l.Quantity));
+            else groups[i] = (groups[i].First, groups[i].Qty + l.Quantity);
+        }
+        if (isWcd) return true;
+        foreach (var g in groups)
+        {
+            var quoted = q.Items.Where(it => SameMaterial(it, g.First)).Sum(it => it.Quantity ?? 0m);
+            if (Math.Round(quoted, 3) != Math.Round(g.Qty, 3)) return false;
+        }
+        return true;
+    }
+
+    private static bool SameLineMaterial(ZohoSalesOrderLine a, ZohoSalesOrderLine b) =>
+        (!string.IsNullOrEmpty(a.MaterialId) && a.MaterialId == b.MaterialId)
+        || (!string.IsNullOrWhiteSpace(a.MaterialCode) && string.Equals(a.MaterialCode.Trim(), (b.MaterialCode ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
+        || (string.IsNullOrWhiteSpace(a.MaterialId) && string.IsNullOrWhiteSpace(a.MaterialCode)
+            && string.Equals((a.Description ?? "").Trim(), (b.Description ?? "").Trim(), StringComparison.OrdinalIgnoreCase));
+
+    private static bool SameMaterial(ZohoQuoteItem it, ZohoSalesOrderLine l) =>
+        (!string.IsNullOrEmpty(it.MaterialId) && it.MaterialId == l.MaterialId)
+        || (!string.IsNullOrWhiteSpace(it.MaterialCode) && string.Equals(it.MaterialCode.Trim(), (l.MaterialCode ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
+        || (!string.IsNullOrWhiteSpace(it.MaterialName) && string.Equals(it.MaterialName.Trim(), (l.Description ?? "").Trim(), StringComparison.OrdinalIgnoreCase));
+
+    // Last price per Material Code for this customer from Zoho's Last Prices module; empty when the
+    // lookup fails (a reference figure only -- never blocks a preview or a send).
+    private async Task<Dictionary<string, ZohoLastPrice>> LastPricesAsync(string? accountCode, IEnumerable<string?> codes, int docId)
+        => (await LastPricesWithErrorAsync(accountCode, codes, docId)).Prices;
+
+    // Same, plus the reason when Zoho could not be read (shown on the preview so a wrong module /
+    // field name is visible instead of an empty column).
+    private async Task<(Dictionary<string, ZohoLastPrice> Prices, string? Error)> LastPricesWithErrorAsync(
+        string? accountCode, IEnumerable<string?> codes, int docId)
+    {
+        try { return (await lastPriceClient.FindForAccountAsync(accountCode ?? "", codes.Select(c => c ?? "")), null); }
+        catch (Exception e)
+        {
+            log.LogWarning(e, "Zoho Last Prices lookup failed for doc {DocId}", docId);
+            return (new Dictionary<string, ZohoLastPrice>(StringComparer.OrdinalIgnoreCase), e.Message);
+        }
+    }
+
+    private static ZohoSalesOrderLine ToSoLine(MatchedLine l) => new(
+        MaterialId: l.MaterialId, Description: l.Desc, MaterialCode: l.MaterialCode, MaterialGroup: l.MaterialGroup,
+        ShipVia: l.ShipVia, Stock: l.Stock, LeadTimeDays: l.LeadTimeDays, Quantity: l.Quantity, UnitPrice: l.UnitPrice,
+        Unit: l.Unit, ConversionRatio: l.ConversionRatio, SubUnit: l.SubUnit, StatusNote: l.ItemNote1);
+
+    // Delivery date for the Deal / Quote headers (mandatory there): the Sales Order's own date, else
+    // the earliest group date, else today.
+    private static string HeaderDate(string? deliveryDate, IEnumerable<SoGroup> groups) =>
+        deliveryDate is { Length: > 0 } d ? d
+        : groups.Select(g => g.Date).Where(x => x.Length > 0).OrderBy(x => x).FirstOrDefault()
+          ?? DateTime.Today.ToString("yyyy-MM-dd");
+
+    private Task<JsonObject> BuildNewDealRecordAsync(Assembled a, IEnumerable<SoGroup> groups) =>
+        dealClient.BuildCreateRecordAsync(a.Deal.AccountId!, a.Deal.AccountCode,
+            HeaderDate(a.DeliveryDate, groups), a.CustomerRef is { Length: > 0 } cr && cr != "-" ? cr : null,
+            a.PaymentTerms, a.PaymentCurrency, a.Incoterms,
+            a.SoLines.Select(l => new ZohoNewDealLine(l.MaterialId, l.MaterialCode, l.Description, l.MaterialGroup,
+                l.Quantity, l.UnitPrice, l.Unit, l.LastPrice)).ToList(), a.OwnerId);
+
+    // Megachem (12 Nov 2026): Zoho rejects a new Deal whose Owner is not an active Zoho user (e.g. the
+    // customer's Account Owner has left), so check the owner before opening the Deal and tell CS to
+    // pick the Sales person on the page. If Zoho's user list can't be read (e.g. the refresh token
+    // lacks ZohoCRM.users.READ) the check is skipped and Zoho decides, as before.
+    // Megachem (12 Nov 2026): the Quote and Sales Orders belong to the same Sales as their Deal. The Deal
+    // Owner's Zoho user id: read off the Deal itself once it exists; for a Deal that Send will open,
+    // the Sales CS picked, else the customer's Account Owner (what BuildCreateRecordAsync uses).
+    // Null when it can't be read -- the record is then sent without an Owner, as before.
+    private async Task<string?> DealOwnerIdAsync(string? dealId, Assembled a)
+    {
+        static string? OwnerIdOf(JsonObject? rec) =>
+            rec?["Owner"] is JsonObject o && o["id"] is JsonValue v && v.TryGetValue<string>(out var id) && !string.IsNullOrWhiteSpace(id) ? id : null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(dealId)) return OwnerIdOf(await dealClient.GetRecordAsync(dealId));
+            return a.OwnerId ?? OwnerIdOf(await accountClient.GetRecordAsync(a.Deal.AccountId!));
+        }
+        catch (Exception e)
+        {
+            log.LogWarning(e, "Could not read the Deal Owner for Deal {DealId}", dealId);
+            return null;
+        }
+    }
+
+    // Zoho refused the Owner (e.g. that user was deactivated after the Deal was made).
+    private static bool OwnerRejected(ZohoUpsertResult r) =>
+        r.Status != "success" && (r.Message ?? "").Contains("field=Owner", StringComparison.OrdinalIgnoreCase);
+
+    // Ms_User Sales person (Sales Organization 1000) -> the Zoho user id for the new Deal's Owner.
+    private async Task<string> ResolveSalesOwnerAsync(string salesUserId)
+    {
+        var sales = await userRepo.FindSalesUserAsync(salesUserId, ZohoAccountController.MgtSalesOrg)
+            ?? throw new HttpApiException(400, "The selected Sales person is not an active user of Sales Organization 1000. Pick another Sales — nothing was sent.");
+        ZohoUser? zohoUser;
+        try { zohoUser = await zohoClient.FindActiveUserAsync(sales.Email, sales.Name); }
+        catch (Exception e)
+        {
+            throw new HttpApiException(502, $"Could not look up Sales \"{sales.Name}\" in Zoho CRM: {e.Message} — nothing was sent.");
+        }
+        return zohoUser?.Id ?? throw new HttpApiException(400,
+            $"Sales \"{sales.Name}\"{(sales.Email is null ? "" : $" ({sales.Email})")} was not found as an active user in Zoho CRM (checked by email, then English name). Check the email / name in Zoho or pick another Sales — nothing was sent.");
+    }
+
+    private async Task CheckNewDealOwnerAsync(Assembled a)
+    {
+        string? ownerId = a.OwnerId, ownerName = null;
+        if (ownerId is null)
+        {
+            var account = await accountClient.GetRecordAsync(a.Deal.AccountId!);
+            if (account?["Owner"] is JsonObject owner)
+            {
+                ownerId = owner["id"] is JsonValue idv && idv.TryGetValue<string>(out var id) ? id : null;
+                ownerName = owner["name"] is JsonValue nv && nv.TryGetValue<string>(out var name) ? name : null;
+            }
+        }
+        if (string.IsNullOrWhiteSpace(ownerId)) return; // BuildCreateRecordAsync reports a missing owner
+        List<ZohoUser> users;
+        try { users = await zohoClient.GetActiveUsersAsync(); }
+        catch (Exception e)
+        {
+            log.LogWarning(e, "Could not read the Zoho users to check the owner of the new Deal");
+            return;
+        }
+        if (users.Count == 0 || users.Any(u => u.Id == ownerId)) return;
+        throw new HttpApiException(400, a.OwnerId is null
+            ? $"The customer's Account Owner{(string.IsNullOrWhiteSpace(ownerName) ? "" : $" \"{ownerName}\"")} is not an active user in Zoho CRM, so Zoho cannot assign the new Deal to them. Pick the Sales person (Deal Owner) above, then send again — nothing was sent."
+            : "The selected Sales person is not an active user in Zoho CRM any more. Reload the Sales list, pick another, then send again — nothing was sent.");
+    }
+
+    private Task<JsonObject> BuildNewQuoteRecordAsync(Assembled a, string? dealId, ZohoShipToInfo? shipTo, IEnumerable<SoGroup> groups) =>
+        quoteClient.BuildRecordAsync(dealId, a.Deal.AccountId!, a.Subject, a.Deal.AccountCode, a.TaxId, a.CustomerRef,
+            HeaderDate(a.DeliveryDate, groups), a.PaymentTerms, a.PaymentCurrency, a.Incoterms, shipTo, a.SoLines);
+
+    // Step 1 of a send without a Deal: open the (non-WCD) Deal. A retry after a failed later step
+    // reuses the Deal an earlier attempt opened (same customer, same Customer Ref, not WCD, stage
+    // NewDealStage) instead of opening a second one.
+    private async Task<ZohoDeal> EnsureDealAsync(int docId, Assembled a, List<SoGroup> groups, string actor)
+    {
+        var po = (a.CustomerRef ?? "").Trim();
+        if (po.Length > 0 && po != "-" && !string.IsNullOrWhiteSpace(a.Deal.AccountCode))
+        {
+            try
+            {
+                var open = await dealClient.FindOpenDealsByAccountCodeAsync(a.Deal.AccountCode!);
+                var earlier = open.FirstOrDefault(d => !d.IsWcd && d.Stage == ZohoDealClient.NewDealStage
+                    && string.Equals((d.CustomerRef ?? "").Trim(), po, StringComparison.OrdinalIgnoreCase));
+                if (earlier is not null && !string.IsNullOrEmpty(earlier.AccountId))
+                {
+                    await repo.LogAuditAsync(docId, "SO", "CREATE", actor, fileName: a.Doc.GetStr("fileName"),
+                        detail: $"Using Zoho Deal \"{earlier.DealName}\" (Customer Ref {po}, no forecast) opened earlier instead of opening another");
+                    return earlier;
+                }
+            }
+            catch (Exception e)
+            {
+                log.LogWarning(e, "Could not check Zoho for an earlier Deal of doc {DocId}", docId);
+            }
+        }
+
+        await CheckNewDealOwnerAsync(a);
+        JsonObject record;
+        try { record = await BuildNewDealRecordAsync(a, groups); }
+        catch (TimeoutException)
+        {
+            throw new HttpApiException(504, "Zoho took too long to return the Deal field definitions. No new Deal, Quote or Sales Order was created. Please try sending again.");
+        }
+        ZohoUpsertResult res;
+        try { res = await dealClient.CreateAsync(record); }
+        catch (Exception e) { res = new ZohoUpsertResult { SapKey = "", ZohoId = "", Status = "error", Message = e.Message }; }
+        if (res.Status != "success" || string.IsNullOrEmpty(res.ZohoId))
+        {
+            await repo.LogAuditAsync(docId, "SO", "CREATE", actor, fileName: a.Doc.GetStr("fileName"),
+                detail: $"Could not open a new Zoho Deal for customer {a.Deal.AccountCode}: {res.Message}");
+            throw new HttpApiException(400, $"Could not open a new Deal in Zoho CRM: {res.Message} — nothing was sent");
+        }
+        var created = await dealClient.GetByIdAsync(res.ZohoId);
+        if (string.IsNullOrWhiteSpace(created?.DealName))
+            throw new HttpApiException(400, $"Deal {res.ZohoId} was created, but its name could not be read back from Zoho. Please retry; no Quote or Sales Order was created.");
+        var deal = created is null || string.IsNullOrEmpty(created.AccountId)
+            ? a.Deal with { Id = res.ZohoId }
+            : created;
+        await repo.LogAuditAsync(docId, "SO", "CREATE", actor, fileName: a.Doc.GetStr("fileName"),
+            detail: $"Opened Zoho Deal \"{deal.DealName}\" (record {res.ZohoId}, Forecast Status No, Stage {ZohoDealClient.NewDealStage}) — the document had no Deal");
+        return deal;
+    }
+
+    // Step 2: the Deal's Quote for this document (PlanQuoteAsync), or a new one (Stage Open) with
+    // every line of the document. One Quote per document; each Sales Order of the document links to it.
+    private async Task<(string Id, string? No)> EnsureQuoteAsync(int docId, ZohoDeal deal, Assembled a,
+        ZohoShipToInfo? shipTo, List<SoGroup> groups, string actor, string? ownerId = null)
+    {
+        QuotePlan plan;
+        try { plan = await PlanQuoteAsync(deal, a.CustomerRef, a.SoLines, a.QuoteRefs); }
+        catch (Exception e)
+        {
+            log.LogWarning(e, "Could not read the Quotes of Deal {DealId} (doc {DocId})", deal.Id, docId);
+            throw new HttpApiException(400, $"Could not read the Quotes of Deal \"{deal.DealName}\" from Zoho CRM: {e.Message} — nothing was sent");
+        }
+        if (plan.Quote is { } q)
+        {
+            await repo.LogAuditAsync(docId, "SO", "CREATE", actor, fileName: a.Doc.GetStr("fileName"),
+                detail: $"Using Zoho Quote {q.QuoteNo ?? q.Id} of Deal \"{deal.DealName}\" ({plan.Reason})");
+            return (q.Id, q.QuoteNo);
+        }
+
+        var record = await BuildNewQuoteRecordAsync(a, deal.Id, shipTo, groups);
+        if (!string.IsNullOrWhiteSpace(ownerId)) record["Owner"] = new JsonObject { ["id"] = ownerId };
+        ZohoUpsertResult res;
+        try { res = await quoteClient.CreateAsync(record); }
+        catch (Exception e) { res = new ZohoUpsertResult { SapKey = "", ZohoId = "", Status = "error", Message = e.Message }; }
+        if (OwnerRejected(res))
+        {
+            // Deal Owner no longer usable in Zoho: create the Quote without it rather than fail.
+            await repo.LogAuditAsync(docId, "SO", "CREATE", actor, fileName: a.Doc.GetStr("fileName"),
+                detail: $"Zoho refused the Deal Owner as Quote owner ({res.Message}) — Quote created without it");
+            record.Remove("Owner");
+            try { res = await quoteClient.CreateAsync(record); }
+            catch (Exception e) { res = new ZohoUpsertResult { SapKey = "", ZohoId = "", Status = "error", Message = e.Message }; }
+        }
+        if (res.Status != "success" || string.IsNullOrEmpty(res.ZohoId))
+        {
+            await repo.LogAuditAsync(docId, "SO", "CREATE", actor, fileName: a.Doc.GetStr("fileName"),
+                detail: $"Could not create a Zoho Quote on Deal \"{deal.DealName}\": {res.Message}");
+            throw new HttpApiException(400, $"Could not create the Quote in Zoho CRM: {res.Message} — no Sales Order was sent");
+        }
+        string? no = null;
+        try { no = await quoteClient.QuoteNoAsync(res.ZohoId); }
+        catch (Exception e) { log.LogWarning(e, "Could not read back the Quote No. of Zoho Quote {Id}", res.ZohoId); }
+        await repo.LogAuditAsync(docId, "SO", "CREATE", actor, fileName: a.Doc.GetStr("fileName"),
+            detail: $"Created Zoho Quote {no ?? res.ZohoId} (Stage {ZohoQuoteClient.NewQuoteStage}) on Deal \"{deal.DealName}\" — {plan.Reason}");
+        return (res.ZohoId, no);
     }
 
     // Distinct per-line delivery dates (extra.deliveryDate, OCR-prefilled / CS-edited), blanks ignored.
@@ -300,13 +694,89 @@ public class ZohoSalesOrderController(
             throw new HttpApiException(400, "A Deal must be selected first");
 
         var d = await BuildDefaultsAsync(docId, dealId);
-        var paymentTermsOptions = await soClient.GetPicklistOptionsAsync("Payment_Terms");
-        var paymentCurrencyOptions = await soClient.GetPicklistOptionsAsync("Payment_Currency");
+        // Deal -> Quote -> Sales Order plan shown above the editor (27 Oct 2026).
+        string quoteAction, quoteReason; string? quoteNo = null, quoteStage = null;
+        try
+        {
+            var plan = await PlanQuoteAsync(d.Deal, d.CustomerRef, d.Lines.Select(ToSoLine).ToList(), d.QuoteRefs);
+            quoteAction = plan.Quote is null ? "create" : "use";
+            quoteReason = plan.Reason; quoteNo = plan.Quote?.QuoteNo; quoteStage = plan.Quote?.Stage;
+        }
+        catch (Exception e)
+        {
+            log.LogWarning(e, "Preview: could not read the Quotes of Deal {DealId}", d.Deal.Id);
+            quoteAction = "unknown"; quoteReason = "Could not read the Deal's Quotes from Zoho CRM: " + e.Message;
+        }
+        var (previewLastPrices, lastPriceError) = await LastPricesWithErrorAsync(d.Deal.AccountCode, d.Lines.Select(l => l.MaterialCode), docId);
+        // The dropdown options only decorate the editor (blank = "use Deal default"), so a slow or
+        // failing Zoho settings/fields call must not fail the whole preview: give it 20 s, then
+        // carry on with empty lists. The second lookup reads the cached field list.
+        List<string> paymentTermsOptions = [], paymentCurrencyOptions = [];
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            paymentTermsOptions = await soClient.GetPicklistOptionsAsync("Payment_Terms", cts.Token);
+            paymentCurrencyOptions = await soClient.GetPicklistOptionsAsync("Payment_Currency", cts.Token);
+        }
+        catch (Exception e)
+        {
+            log.LogWarning(e, "Preview: could not read the Payment Terms / Currency picklists from Zoho CRM");
+        }
+
+        string? dealOwnerName = null, dealOwnerError = null, dealOwnerId = null;
+        bool? dealOwnerActive = null;
+        try
+        {
+            var ownerRecord = d.NewDeal
+                ? await accountClient.GetRecordAsync(d.Deal.AccountId!)
+                : await dealClient.GetRecordAsync(d.Deal.Id);
+            if (ownerRecord?["Owner"] is JsonObject owner)
+            {
+                dealOwnerName = owner["name"]?.GetValue<string>();
+                dealOwnerId = owner["id"] is JsonValue idv && idv.TryGetValue<string>(out var oid) ? oid : null;
+            }
+            if (string.IsNullOrWhiteSpace(dealOwnerName))
+                dealOwnerError = "Responsible salesperson could not be determined.";
+            // A new Deal goes to the Account Owner: flag it when that user is not active in Zoho any
+            // more (Zoho would reject the Owner id), so CS picks the Sales person first (12 Nov 2026).
+            if (d.NewDeal && !string.IsNullOrWhiteSpace(dealOwnerId))
+            {
+                try
+                {
+                    var users = await zohoClient.GetActiveUsersAsync();
+                    if (users.Count > 0) dealOwnerActive = users.Any(u => u.Id == dealOwnerId);
+                }
+                catch (Exception e) { log.LogWarning(e, "Preview: could not read the Zoho users"); }
+                if (dealOwnerActive == false)
+                    dealOwnerError = $"Account Owner \"{dealOwnerName}\" is not an active user in Zoho CRM. Pick the Sales person for the new Deal.";
+            }
+        }
+        catch (Exception e)
+        {
+            log.LogWarning(e, "Preview: could not read the Deal owner for account {AccountCode}", d.Deal.AccountCode);
+            dealOwnerError = "Responsible salesperson is temporarily unavailable. Please reload the preview.";
+        }
 
         return Ok(new
         {
             dealName = d.Deal.DealName,
+            dealOwnerName,
+            dealOwnerError,
+            dealOwnerId,
+            dealOwnerActive,
             accountCode = d.Deal.AccountCode,
+            flow = new
+            {
+                wcd = d.Deal.IsWcd,
+                forecastStatus = d.Deal.ForecastStatus,
+                newDeal = d.NewDeal,
+                dealStage = d.Deal.Stage,
+                quoteAction,
+                quoteNo,
+                quoteStage,
+                quoteReason,
+                quoteRefs = d.QuoteRefs ?? [],
+            },
             subject = d.Subject,
             customerRef = d.CustomerRef,
             deliveryDate = d.DeliveryDate,
@@ -317,6 +787,7 @@ public class ZohoSalesOrderController(
             remarks = d.Remarks,
             paymentTermsOptions,
             paymentCurrencyOptions,
+            lastPriceError,
             lines = d.Lines.Select(l => new
             {
                 itemNo = l.ItemNo,
@@ -329,6 +800,9 @@ public class ZohoSalesOrderController(
                 unit = l.Unit,
                 conversionRatio = l.ConversionRatio,
                 subUnit = l.SubUnit,
+                lastPrice = previewLastPrices.TryGetValue(l.MaterialCode ?? "", out var lp) ? lp.Price : (decimal?)null,
+                lastPriceDate = previewLastPrices.TryGetValue(l.MaterialCode ?? "", out var lpd) ? lpd.UpdateDate : null,
+                lastPriceSo = previewLastPrices.TryGetValue(l.MaterialCode ?? "", out var lps) ? lps.SalesOrderName : null,
             }),
             skipped = d.Skipped,
         });
@@ -338,9 +812,10 @@ public class ZohoSalesOrderController(
     // fold in the caller's edits + any AI-confirmed material matches, and assemble the exact line
     // list + resolved header values that both endpoints hand to the ZohoSalesOrderClient. Material
     // identity per line always comes from the server-side Deal Item match, never the request.
-    private async Task<Assembled> AssembleAsync(int docId, CreateSalesOrderRequest body)
+    private async Task<Assembled> AssembleAsync(int docId, CreateSalesOrderRequest body, bool forCreate = false)
     {
-        var d = await BuildDefaultsAsync(docId, body.DealId, requireUomConversion: true);
+        var d = await BuildDefaultsAsync(docId, body.DealId, requireUomConversion: true,
+            enforceDealAccount: forCreate && !body.AcceptOtherAccount);
 
         var overrides = (body.Lines ?? []).Where(x => !string.IsNullOrEmpty(x.ItemNo))
             .ToDictionary(x => x.ItemNo, x => x);
@@ -371,6 +846,8 @@ public class ZohoSalesOrderController(
         if (resolvedLines.Count == 0)
             throw new HttpApiException(400, "No document line could be matched to a Deal Item in \"" + d.Deal.DealName + "\" — nothing to send to Zoho");
 
+        // Zoho's Last Prices module (customer + material) -- copied into each item's Last_Price.
+        var lastPrices = await LastPricesAsync(d.Deal.AccountCode, resolvedLines.Select(l => l.MaterialCode), docId);
         var soLines = resolvedLines.Select(l =>
         {
             overrides.TryGetValue(l.ItemNo, out var ov);
@@ -387,7 +864,8 @@ public class ZohoSalesOrderController(
                 Unit: ov?.Unit is { Length: > 0 } ? ov.Unit : l.Unit,
                 ConversionRatio: l.ConversionRatio,
                 SubUnit: l.SubUnit,
-                StatusNote: l.ItemNote1);
+                StatusNote: l.ItemNote1,
+                LastPrice: lastPrices.TryGetValue(l.MaterialCode ?? "", out var lp) ? lp.Price : null);
         }).ToList();
 
         var subject = body.Subject is { Length: > 0 } ? body.Subject : d.Subject;
@@ -402,12 +880,16 @@ public class ZohoSalesOrderController(
             PaymentTerms: body.PaymentTerms is { Length: > 0 } ? body.PaymentTerms : d.PaymentTerms,
             PaymentCurrency: body.PaymentCurrency is { Length: > 0 } ? body.PaymentCurrency : d.PaymentCurrency,
             Incoterms: body.Incoterms is { Length: > 0 } ? body.Incoterms : d.Incoterms,
-            ShipTo: body.ShipTo,
-            Remarks: body.Remarks is { Length: > 0 } ? body.Remarks : d.Remarks,
+            ShipTo: await FillShipToAddressAsync(d.Deal, body.ShipTo, docId),
+            // Null means no override; an explicit empty string clears the document's Remark.
+            Remarks: body.Remarks ?? d.Remarks,
             SoLines: soLines,
             StillSkipped: stillSkipped,
             Doc: d.Doc,
-            SoItemNos: resolvedLines.Select(l => l.ItemNo).ToList());
+            SoItemNos: resolvedLines.Select(l => l.ItemNo).ToList(),
+            NewDeal: d.NewDeal,
+            QuoteRefs: d.QuoteRefs ?? [],
+            OwnerId: d.NewDeal && !string.IsNullOrWhiteSpace(body.SalesUserId) ? await ResolveSalesOwnerAsync(body.SalesUserId.Trim()) : null);
     }
 
     private record Assembled(
@@ -417,7 +899,10 @@ public class ZohoSalesOrderController(
         ZohoShipToInfo? ShipTo, string? Remarks,
         List<ZohoSalesOrderLine> SoLines, List<SkippedLine> StillSkipped,
         Dictionary<string, object?> Doc,
-        List<string> SoItemNos); // itemNo of each SoLines entry (same order) -- used to cut per-delivery-date groups
+        List<string> SoItemNos, // itemNo of each SoLines entry (same order) -- used to cut per-delivery-date groups
+        bool NewDeal = false,
+        List<string>? QuoteRefs = null,
+        string? OwnerId = null);
 
     // POST /api/zoho/sales-order/create/{docId} { dealId, ...edited fields } — {docId} as a route
     // parameter (not buried inside the body) so DepartmentAccessFilter's docId-based module gate
@@ -436,112 +921,297 @@ public class ZohoSalesOrderController(
 
         if (existing.GetStr("status") == "SPLIT")
             throw new HttpApiException(400, "This document was split into separate documents — send those instead");
+        if (existing.GetStr("module") != "SO")
+            throw new HttpApiException(400, "Only Sales Order documents can be sent to Zoho CRM");
+        // Only MGT Sales Orders go to Zoho; GLC's go to SAP (DocumentsController post-so). The
+        // company stamped on the document wins over its editable header text.
+        if (string.Equals(config.CompanyForSalesOrg(await DocSalesOrgAsync(docId, existing))?.Name, "GLC", StringComparison.OrdinalIgnoreCase))
+            throw new HttpApiException(400, "This Sales Order belongs to GLC — it is sent to SAP, not Zoho CRM");
 
-        // One Zoho Sales Order PER DELIVERY DATE (Megachem rule, same as GLC/SAP), all from this one
-        // document -- replaces "split into child documents" (5 Oct 2026). Every group gets the same
-        // Customer PO; its own Delivery_Date; groups already created are skipped (no duplicates on a
-        // retry); each result is stamped on the group's lines (PostedSoNo / PostError) + ocr.PostLog.
-        var groups = SoDeliveryGroups.Build((Dictionary<string, object?>)existing["header"]!,
-            (List<Dictionary<string, object?>>)existing["lines"]!);
+        // One Zoho Sales Order PER SO GROUP + DELIVERY DATE (SoDeliveryGroups; same rule as GLC/SAP),
+        // all from this one document -- replaces "split into child documents". Every group gets the
+        // same Customer PO, its own Delivery_Date and its SO Group's ship-to; groups already created
+        // are skipped (no duplicates on a retry); each result is stamped on the group's lines
+        // (PostedSoNo / PostError) + ocr.PostLog.
+        var existingHeader = (Dictionary<string, object?>)existing["header"]!;
+        var groups = SoDeliveryGroups.Build(existingHeader, (List<Dictionary<string, object?>>)existing["lines"]!);
         var multi = groups.Count > 1;
-        var a = await AssembleAsync(docId, body);
         var states = (await soPosts.GroupStatesAsync(docId, groups)).ToDictionary(x => x.Key);
-        var actor = await ActorAsync();
-        var results = new List<object>();
-        string? firstZohoId = states.Values.Where(x => x.Posted).Select(x => x.DocNo).FirstOrDefault(x => !string.IsNullOrEmpty(x));
-        string? firstError = null;
-        var linesSent = 0;
 
-        for (var gi = 0; gi < groups.Count; gi++)
+        // Megachem rule (6 Oct 2026): an MGT Sales Order must have a Ship-to before it is sent --
+        // now checked per Sales Order: each SO Group uses its own chosen ship-to, else the document's.
+        var missingShipTo = groups
+            .Where(g => !(states.TryGetValue(g.Key, out var st) && st.Posted))
+            .Where(g => !HasShipTo(GroupShipTo(existingHeader, g) ?? body.ShipTo))
+            .Select(g => g.SoGroupNo).Distinct().ToList();
+        if (missingShipTo.Count > 0)
+            throw new HttpApiException(400, multi
+                ? $"Select a Ship-to for SO Group {string.Join(", ", missingShipTo)} before sending the Sales Orders to Zoho CRM"
+                : "Select a Ship-to before sending the Sales Order to Zoho CRM");
+
+        var a = await AssembleAsync(docId, body, forCreate: true);
+
+        // One send at a time per document (double click, second tab, SAP and Zoho at once): see
+        // SalesOrderPostRepository.TryClaimAsync. States are read again under the claim.
+        var previousStatus = await soPosts.TryClaimAsync(docId)
+            ?? throw new HttpApiException(409, "This Sales Order is being sent right now — wait a moment, then refresh the page");
+        try
         {
-            var g = groups[gi];
-            if (states.TryGetValue(g.Key, out var done) && done.Posted)
-            {
-                results.Add(new { key = g.Key, itemNos = g.ItemNos, success = true, skipped = true, zohoId = done.DocNo, message = "Already created" });
-                continue;
-            }
-            var idx = Enumerable.Range(0, a.SoLines.Count).Where(i => g.ItemNos.Contains(a.SoItemNos[i])).ToList();
-            if (idx.Count == 0)
-            {
-                var msg = "No line of this delivery date is matched to a Deal Item — match it first";
-                firstError ??= msg;
-                results.Add(new { key = g.Key, itemNos = g.ItemNos, success = false, skipped = false, zohoId = (string?)null, message = msg });
-                continue;
-            }
-            var items = idx.Select(i => a.SoLines[i]).ToList();
-            var deliveryDate = multi && g.Key.Length > 0 ? g.Key : a.DeliveryDate;
-            var subject = multi ? GroupSubject(a.Subject, gi + 1, groups.Count) : a.Subject;
+            states = (await soPosts.GroupStatesAsync(docId, groups)).ToDictionary(x => x.Key);
+            var alreadyRecorded = states.Values.Where(s => s.Posted && !string.IsNullOrEmpty(s.DocNo)).Select(s => s.DocNo!).ToHashSet();
+            var actor = await ActorAsync();
+            var results = new List<object>();
+            // Zoho record id of a Sales Order created in THIS call -- used to read it back for the
+            // SharePoint folder. (The stored DocNo is now Zoho's Sales Order No., not the record id; and
+            // a document only reaches POSTED here when this call created at least one order.)
+            string? firstZohoId = null;
+            string? firstError = null;
+            var linesSent = 0;
 
-            ZohoUpsertResult result;
-            try
+            // Zoho chain Deal -> Quote -> Sales Order (Megachem, 27 Oct 2026): before the first Sales
+            // Order of this send, make sure the Deal and its Quote exist -- open a (non-WCD) Deal when
+            // the document has none, and find the Deal's Quote for this document or create one. Every
+            // Sales Order below links to that Quote. Skipped when every group is already in Zoho.
+            var deal = a.Deal;
+            string? quoteId = null, quoteNo = null, dealOwnerId = null;
+            if (groups.Any(g => !(states.TryGetValue(g.Key, out var st) && st.Posted)))
             {
-                result = await soClient.CreateAsync(
-                    dealId: a.Deal.Id, accountId: a.Deal.AccountId!, subject: subject, accountCode: a.Deal.AccountCode,
-                    taxId: a.TaxId, customerRef: a.CustomerRef, deliveryDate: deliveryDate,
-                    paymentTerms: a.PaymentTerms, paymentCurrency: a.PaymentCurrency, incoterms: a.Incoterms,
-                    shipTo: a.ShipTo, items: items, remarks: a.Remarks);
+                if (a.NewDeal)
+                {
+                    deal = await EnsureDealAsync(docId, a, groups, actor);
+                    // Zoho may rename a new Deal by its own naming format: the Quote / Sales Order Subject
+                    // follows the Deal's real name unless the person typed a Subject themselves.
+                    if (string.IsNullOrWhiteSpace(body.Subject) && !string.IsNullOrWhiteSpace(deal.DealName))
+                        a = a with { Subject = deal.DealName.Length > 50 ? deal.DealName[..50] : deal.DealName };
+                }
+                var quoteShipTo = a.ShipTo ?? groups.Select(g => GroupShipTo(existingHeader, g)).FirstOrDefault(x => x is not null);
+                dealOwnerId = await DealOwnerIdAsync(deal.Id, a);
+                (quoteId, quoteNo) = await EnsureQuoteAsync(docId, deal, a, quoteShipTo, groups, actor, dealOwnerId);
             }
-            catch (Exception e)
+
+            for (var gi = 0; gi < groups.Count; gi++)
             {
-                log.LogError(e,
-                    "Zoho Sales Order creation failed for document {DocId}, delivery-date group {DeliveryDate}, items {ItemNos}",
-                    docId, g.Key, string.Join(",", g.ItemNos));
-                result = new ZohoUpsertResult { SapKey = "", ZohoId = "", Status = "error", Message = e.Message };
+                var g = groups[gi];
+                var hasState = states.TryGetValue(g.Key, out var done);
+                if (hasState && done!.Posted)
+                {
+                    results.Add(new { key = g.Key, itemNos = g.ItemNos, success = true, skipped = true, zohoId = done.DocNo, message = "Already created" });
+                    continue;
+                }
+                var idx = Enumerable.Range(0, a.SoLines.Count).Where(i => g.ItemNos.Contains(a.SoItemNos[i])).ToList();
+                // Every line of the group must go out together: the group's lines are all stamped with
+                // the created Sales Order below, so sending only the matched ones used to mark an
+                // unmatched line as sent (and lock the document) although Zoho never received it.
+                var unmatched = g.ItemNos.Where(n => !idx.Any(i => a.SoItemNos[i] == n)).ToList();
+                if (idx.Count == 0 || unmatched.Count > 0)
+                {
+                    var msg = idx.Count == 0
+                        ? "No line of this Sales Order is matched to a Deal Item — match it first"
+                        : $"Item {string.Join(", ", unmatched)} is not matched to a Deal Item — match it first (nothing in this Sales Order was sent)";
+                    firstError ??= msg;
+                    await soPosts.RecordAsync(docId, "SO", g.ItemNos, false, null, msg, "Zoho:Sales_Orders", "{}", actor, salesOrg: null);
+                    results.Add(new { key = g.Key, itemNos = g.ItemNos, success = false, skipped = false, zohoId = (string?)null, message = msg });
+                    continue;
+                }
+                var items = idx.Select(i => a.SoLines[i]).ToList();
+                var deliveryDate = multi && g.Date.Length > 0 ? g.Date : a.DeliveryDate;
+                var shipTo = GroupShipTo(existingHeader, g) ?? a.ShipTo;
+                var subject = a.Subject;
+
+                // The previous attempt of this group failed. A timeout can fail AFTER Zoho created the
+                // order, so look for it before sending again (same Deal, Customer Ref, Subject and
+                // delivery date, created in the last 7 days, not recorded on this document yet).
+                (string Id, string? SoNo)? earlierOrder = null;
+                if (hasState && !string.IsNullOrEmpty(done!.Error) && !string.IsNullOrWhiteSpace(a.CustomerRef))
+                    earlierOrder = await soClient.FindExistingAsync(deal.Id, a.CustomerRef!, subject, deliveryDate,
+                        DateTime.UtcNow.AddDays(-7), alreadyRecorded);
+
+                ZohoUpsertResult result;
+                if (earlierOrder is { } found)
+                {
+                    result = new ZohoUpsertResult
+                    {
+                        SapKey = "", ZohoId = found.Id, Status = "success",
+                        Message = $"Already in Zoho as {found.SoNo ?? found.Id} (created by an earlier attempt that reported an error) — not sent again",
+                    };
+                }
+                else try
+                {
+                    result = await soClient.CreateAsync(
+                        dealId: deal.Id, accountId: deal.AccountId!, subject: subject, accountCode: deal.AccountCode,
+                        taxId: a.TaxId, customerRef: a.CustomerRef, deliveryDate: deliveryDate,
+                        paymentTerms: a.PaymentTerms, paymentCurrency: a.PaymentCurrency, incoterms: a.Incoterms,
+                        shipTo: shipTo, items: items, remarks: a.Remarks, quoteId: quoteId, quoteNo: quoteNo,
+                        ownerId: dealOwnerId);
+                    if (OwnerRejected(result))
+                    {
+                        // Deal Owner no longer usable in Zoho: send the Sales Order without it rather than fail.
+                        await repo.LogAuditAsync(docId, "SO", "CREATE", actor, fileName: a.Doc.GetStr("fileName"),
+                            detail: $"Zoho refused the Deal Owner as Sales Order owner ({result.Message}) — sent without it");
+                        dealOwnerId = null;
+                        result = await soClient.CreateAsync(
+                            dealId: deal.Id, accountId: deal.AccountId!, subject: subject, accountCode: deal.AccountCode,
+                            taxId: a.TaxId, customerRef: a.CustomerRef, deliveryDate: deliveryDate,
+                            paymentTerms: a.PaymentTerms, paymentCurrency: a.PaymentCurrency, incoterms: a.Incoterms,
+                            shipTo: shipTo, items: items, remarks: a.Remarks, quoteId: quoteId, quoteNo: quoteNo);
+                    }
+                }
+                catch (Exception e)
+                {
+                    log.LogError(e,
+                        "Zoho Sales Order creation failed for document {DocId}, delivery-date group {DeliveryDate}, items {ItemNos}",
+                        docId, g.Key, string.Join(",", g.ItemNos));
+                    result = new ZohoUpsertResult { SapKey = "", ZohoId = "", Status = "error", Message = e.Message };
+                }
+                var ok = result.Status == "success";
+                if (ok) { linesSent += items.Count; firstZohoId ??= result.ZohoId; } else firstError ??= result.Message;
+                // What people see and search for in Zoho is the "Sales Order No." (auto-number, API
+                // name Quote_No, e.g. 1OR0000310) -- stored as the posted number instead of the long
+                // record id. The record id is kept in the PostLog payload (zohoRecordId).
+                var soNo = ok ? await SalesOrderNoAsync(result.ZohoId) : null;
+                if (soNo is not null) alreadyRecorded.Add(soNo);
+
+                var label = multi ? $" (Sales Order {gi + 1}/{groups.Count}, SO Group {g.SoGroupNo}, delivery {(g.Date.Length > 0 ? g.Date : "-")})" : "";
+                await repo.LogAuditAsync(docId, "SO", "CREATE", actor, fileName: a.Doc.GetStr("fileName"), detail: ok
+                    ? $"Created Zoho Sales Order from Deal \"{deal.DealName}\"{label} -> {soNo} (record {result.ZohoId})"
+                    : $"Zoho Sales Order creation failed from Deal \"{deal.DealName}\"{label}: {result.Message}");
+
+                var payloadJson = JsonSerializer.Serialize(new
+                {
+                    dealId = deal.Id, dealName = deal.DealName, accountId = deal.AccountId, quoteId, quoteNo,
+                    subject, customerRef = a.CustomerRef, deliveryDate,
+                    paymentTerms = a.PaymentTerms, paymentCurrency = a.PaymentCurrency, incoterms = a.Incoterms,
+                    taxId = a.TaxId, remarks = a.Remarks, shipTo, lines = items, group = g.Key,
+                    zohoRecordId = ok ? result.ZohoId : null, salesOrderNo = soNo,
+                }, PyJson.Options);
+                await soPosts.RecordAsync(docId, "SO", g.ItemNos, ok, soNo,
+                    result.Message, "Zoho:Sales_Orders", payloadJson, actor, salesOrg: null);
+                results.Add(new { key = g.Key, itemNos = g.ItemNos, success = ok, skipped = false, zohoId = ok ? result.ZohoId : null, soNo, message = result.Message });
             }
-            var ok = result.Status == "success";
-            if (ok) { linesSent += items.Count; firstZohoId ??= result.ZohoId; } else firstError ??= result.Message;
 
-            var label = multi ? $" (Sales Order {gi + 1}/{groups.Count}, delivery {(g.Key.Length > 0 ? g.Key : "-")})" : "";
-            await repo.LogAuditAsync(docId, "SO", "CREATE", actor, fileName: a.Doc.GetStr("fileName"), detail: ok
-                ? $"Created Zoho Sales Order from Deal \"{a.Deal.DealName}\"{label} -> {result.ZohoId}"
-                : $"Zoho Sales Order creation failed from Deal \"{a.Deal.DealName}\"{label}: {result.Message}");
+            // companyCode "MGT" literal: this controller only ever creates Zoho Sales Orders (MGT).
+            var newStatus = await soPosts.FinalizeAsync(docId, groups, "MGT", actor);
+            // Release before reading the document back so the response never shows POSTING.
+            await soPosts.ReleaseAsync(docId, previousStatus);
 
-            var payloadJson = JsonSerializer.Serialize(new
+            // Queue the source file for SharePoint once EVERY group is in Zoho. The folder comes from
+            // reading one created Sales Order back (its Account's sales person + customer). Best effort.
+            if (newStatus == "POSTED" && !string.IsNullOrEmpty(firstZohoId))
             {
-                dealId = a.Deal.Id, dealName = a.Deal.DealName, accountId = a.Deal.AccountId,
-                subject, customerRef = a.CustomerRef, deliveryDate,
-                paymentTerms = a.PaymentTerms, paymentCurrency = a.PaymentCurrency, incoterms = a.Incoterms,
-                taxId = a.TaxId, remarks = a.Remarks, shipTo = a.ShipTo, lines = items, group = g.Key,
-            }, PyJson.Options);
-            await soPosts.RecordAsync(docId, "SO", g.ItemNos, ok, ok ? result.ZohoId : null,
-                result.Message, "Zoho:Sales_Orders", payloadJson, actor, salesOrg: null);
-            results.Add(new { key = g.Key, itemNos = g.ItemNos, success = ok, skipped = false, zohoId = ok ? result.ZohoId : null, message = result.Message });
+                var folder = await ArchiveFolderAsync(docId, firstZohoId, deal.Id, deal.AccountCode);
+                // File name PONUMBER_YYMMDD (SalesOrderFileName): the header delivery date, else the
+                // earliest line delivery date when the PO prints a date per line (12 Nov 2026).
+                var archiveDate = a.DeliveryDate is { Length: > 0 } hd ? hd
+                    : groups.Select(g => g.Date).Where(x => x.Length > 0).OrderBy(x => x).FirstOrDefault();
+                try { await archive.EnqueueAsync(docId, DocumentTables.ForId(docId).Doc, "MGT", "SO", folder, deliveryDate: archiveDate); }
+                catch (Exception e) { log.LogWarning(e, "Could not queue doc {DocId} for SharePoint (run sql/27 + sql/29?)", docId); }
+            }
+
+            var after = await repo.GetDocumentAsync(docId);
+            return Ok(new
+            {
+                success = newStatus == "POSTED",
+                status = newStatus,
+                zohoId = after.GetStr("sapDocNo"),
+                message = firstError,
+                dealName = deal.DealName,
+                quoteNo,
+                linesSent,
+                skipped = a.StillSkipped,
+                groups = results,
+                document = after,
+            });
         }
-
-        // companyCode "MGT" literal: this controller only ever creates Zoho Sales Orders (MGT).
-        var newStatus = await soPosts.FinalizeAsync(docId, groups, "MGT", actor);
-
-        // Queue the source file for SharePoint once EVERY group is in Zoho. The folder comes from
-        // reading one created Sales Order back (its Account's sales person + customer). Best effort.
-        if (newStatus == "POSTED" && !string.IsNullOrEmpty(firstZohoId))
+        finally
         {
-            var folder = await ArchiveFolderAsync(docId, firstZohoId, a.Deal.Id, a.Deal.AccountCode);
-            try { await archive.EnqueueAsync(docId, DocumentTables.ForId(docId).Doc, "MGT", "SO", folder); }
-            catch (Exception e) { log.LogWarning(e, "Could not queue doc {DocId} for SharePoint (run sql/27 + sql/29?)", docId); }
+            await soPosts.ReleaseAsync(docId, previousStatus);
         }
-
-        var after = await repo.GetDocumentAsync(docId);
-        return Ok(new
-        {
-            success = newStatus == "POSTED",
-            status = newStatus,
-            zohoId = after.GetStr("sapDocNo"),
-            message = firstError,
-            dealName = a.Deal.DealName,
-            linesSent,
-            skipped = a.StillSkipped,
-            groups = results,
-            document = after,
-        });
     }
 
-    // "Deal name / Doc#123 (1/2)" -- Zoho Subject is capped at 50 characters, so the base is cut to
-    // make room for the group suffix instead of losing the suffix.
-    private static string GroupSubject(string baseSubject, int n, int total)
+    // The company (SalesOrg) of a Sales Order: the SalesOrg column stamped at import wins; older
+    // documents without it fall back to the header text.
+    private async Task<string> DocSalesOrgAsync(int docId, Dictionary<string, object?> doc)
     {
-        var suffix = $" ({n}/{total})";
-        var room = Math.Max(0, 50 - suffix.Length);
-        return (baseSubject.Length > room ? baseSubject[..room] : baseSubject) + suffix;
+        // Separate MGT / GLC deployments (27 Oct 2026): always this site's company (DeploymentCompany).
+        if (MgtOcr.Core.Auth.DeploymentCompany.SalesOrg(config) is { Length: > 0 } site) return site;
+        var stamped = (await repo.GetCompanyAsync(docId) ?? "").Trim();
+        if (stamped is "1000" or "2000") return stamped;
+        return ((Dictionary<string, object?>)doc["header"]!).GetStr("salesOrg");
+    }
+
+    // The Zoho ship-to the person chose for this SO Group (header.soGroupShipTos, stored as the
+    // ZohoShipToInfo fields in camelCase), or null when the group uses the document's own ship-to.
+    private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
+    private static ZohoShipToInfo? GroupShipTo(Dictionary<string, object?> header, SoGroup g)
+    {
+        var stored = SoDeliveryGroups.ShipToFor(header, g.SoGroupNo);
+        if (stored is null) return null;
+        try { return JsonSerializer.Deserialize<ZohoShipToInfo>(JsonSerializer.Serialize(stored), WebJson); }
+        catch (JsonException) { return null; }
+    }
+
+    // The Ship-to from the mapping may carry only its code (e.g. 1000939) when the Ship-to master row
+    // has no address saved -- the Zoho Sales Order then got Address Code only (Megachem, 11 Nov 2026).
+    // Fill the empty address fields from the Account's Ship-tos in Zoho: the one with the same code;
+    // else, when the code is the customer's own code, the Account's own Ship-to; else the only one.
+    // Best effort: a Zoho error keeps the Ship-to as it was.
+    private async Task<ZohoShipToInfo?> FillShipToAddressAsync(ZohoDeal deal, ZohoShipToInfo? s, int docId)
+    {
+        if (s is null || string.IsNullOrWhiteSpace(s.Code) || string.IsNullOrWhiteSpace(deal.AccountId)) return s;
+        static bool Blank(string? v) => string.IsNullOrWhiteSpace(v);
+        if (!(Blank(s.Street) && Blank(s.Street2) && Blank(s.Street3) && Blank(s.Street4) && Blank(s.Street5)
+              && Blank(s.HouseNumber) && Blank(s.District) && Blank(s.City) && Blank(s.PostCode))) return s;
+        try
+        {
+            var all = (await accountClient.GetAllShipTosAsync(deal.AccountId)).ShipTos;
+            var code = s.Code.Trim();
+            var hit = all.FirstOrDefault(x => string.Equals((x.Code ?? "").Trim(), code, StringComparison.OrdinalIgnoreCase))
+                ?? (string.Equals(code, (deal.AccountCode ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
+                    ? all.FirstOrDefault(x => x.Source == "account") : null)
+                ?? (all.Count == 1 ? all[0] : null);
+            if (hit is null)
+            {
+                log.LogInformation("Ship-to {Code} of doc {DocId}: no matching Ship-to with an address on Zoho Account {AccountId}", code, docId, deal.AccountId);
+                return s;
+            }
+            static string? F(string? mine, string? zoho) => Blank(mine) ? zoho : mine;
+            return s with
+            {
+                Address = F(s.Address, hit.Address),
+                Street = hit.Street, Street2 = hit.Street2, Street3 = hit.Street3, Street4 = hit.Street4, Street5 = hit.Street5,
+                HouseNumber = hit.HouseNumber, District = hit.District, City = hit.City, DifferenceCity = F(s.DifferenceCity, hit.DifferenceCity),
+                PostCode = hit.PostCode, CountryReg = F(s.CountryReg, hit.CountryReg),
+                Source = F(s.Source, hit.Source), RecordId = F(s.RecordId, hit.RecordId),
+            };
+        }
+        catch (Exception e)
+        {
+            log.LogWarning(e, "Ship-to {Code} of doc {DocId}: could not read the Account's Ship-tos from Zoho", s.Code, docId);
+            return s;
+        }
+    }
+
+    private static bool HasShipTo(ZohoShipToInfo? s) =>
+        s is not null && (!string.IsNullOrWhiteSpace(s.Code) || !string.IsNullOrWhiteSpace(s.Address));
+
+
+    // Zoho's own "Sales Order No." (auto-number field, API name Quote_No) of a just-created record.
+    // The create response only returns the record id, so the record is read back once. Falls back
+    // to the record id when it can't be read, so a send never fails over a display number.
+    private async Task<string> SalesOrderNoAsync(string zohoId)
+    {
+        try
+        {
+            var so = await soClient.GetByIdAsync(zohoId);
+            var no = so?["Quote_No"]?.ToString().Trim();
+            if (!string.IsNullOrEmpty(no)) return no;
+            log.LogWarning("Zoho Sales Order {Id} has no Quote_No (Sales Order No.) - storing the record id", zohoId);
+        }
+        catch (Exception e)
+        {
+            log.LogWarning(e, "Could not read the Sales Order No. (Quote_No) of Zoho record {Id} - storing the record id", zohoId);
+        }
+        return zohoId;
     }
 
     // SharePoint folder "{Sales}/{CustomerCode}_{CustomerName}": read the created Sales Order back
@@ -586,9 +1256,50 @@ public class ZohoSalesOrderController(
             throw new HttpApiException(400, "A Deal must be selected first");
 
         var doc = await repo.GetDocumentAsync(docId);
-        var groups = SoDeliveryGroups.Build((Dictionary<string, object?>)doc["header"]!, (List<Dictionary<string, object?>>)doc["lines"]!);
+        var docHeader = (Dictionary<string, object?>)doc["header"]!;
+        var groups = SoDeliveryGroups.Build(docHeader, (List<Dictionary<string, object?>>)doc["lines"]!);
         var multi = groups.Count > 1;
         var a = await AssembleAsync(docId, body);
+
+        // Deal / Quote steps of the send (27 Oct 2026), shown the same way: the record that would be
+        // created, or which existing one is used.
+        const string createdOnSend = "(created on Send)";
+        // Quote / Sales Orders are owned by the Deal Owner (12 Nov 2026) -- shown in the payload too.
+        var payloadOwnerId = await DealOwnerIdAsync(a.NewDeal ? null : a.Deal.Id, a);
+        var dealPart = new JsonObject();
+        if (a.NewDeal)
+        {
+            dealPart["action"] = "create";
+            dealPart["record"] = await BuildNewDealRecordAsync(a, groups);
+        }
+        else
+        {
+            dealPart["action"] = "use";
+            dealPart["id"] = a.Deal.Id;
+            dealPart["dealName"] = a.Deal.DealName;
+            dealPart["forecastStatus"] = a.Deal.ForecastStatus;
+            dealPart["wcd"] = a.Deal.IsWcd;
+        }
+        var quotePart = new JsonObject();
+        string quoteIdForSo = createdOnSend; string? quoteNoForSo = createdOnSend;
+        var plan = await PlanQuoteAsync(a.Deal, a.CustomerRef, a.SoLines, a.QuoteRefs);
+        quotePart["reason"] = plan.Reason;
+        if (plan.Quote is { } pq)
+        {
+            quotePart["action"] = "use";
+            quotePart["id"] = pq.Id;
+            quotePart["quoteNo"] = pq.QuoteNo;
+            quoteIdForSo = pq.Id; quoteNoForSo = pq.QuoteNo;
+        }
+        else
+        {
+            quotePart["action"] = "create";
+            var quoteShipTo = a.ShipTo ?? groups.Select(g => GroupShipTo(docHeader, g)).FirstOrDefault(x => x is not null);
+            var quoteRecord = await BuildNewQuoteRecordAsync(a, a.NewDeal ? createdOnSend : a.Deal.Id, quoteShipTo, groups);
+            if (!string.IsNullOrWhiteSpace(payloadOwnerId)) quoteRecord["Owner"] = new JsonObject { ["id"] = payloadOwnerId };
+            quotePart["record"] = quoteRecord;
+        }
+
         var records = new System.Text.Json.Nodes.JsonArray();
         for (var gi = 0; gi < groups.Count; gi++)
         {
@@ -596,12 +1307,13 @@ public class ZohoSalesOrderController(
             var items = Enumerable.Range(0, a.SoLines.Count).Where(i => g.ItemNos.Contains(a.SoItemNos[i])).Select(i => a.SoLines[i]).ToList();
             if (items.Count == 0) continue;
             var record = await soClient.BuildRecordAsync(
-                dealId: a.Deal.Id, accountId: a.Deal.AccountId!,
-                subject: multi ? GroupSubject(a.Subject, gi + 1, groups.Count) : a.Subject,
+                dealId: a.NewDeal ? createdOnSend : a.Deal.Id, accountId: a.Deal.AccountId!,
+                subject: a.Subject,
                 accountCode: a.Deal.AccountCode, taxId: a.TaxId, customerRef: a.CustomerRef,
-                deliveryDate: multi && g.Key.Length > 0 ? g.Key : a.DeliveryDate,
+                deliveryDate: multi && g.Date.Length > 0 ? g.Date : a.DeliveryDate,
                 paymentTerms: a.PaymentTerms, paymentCurrency: a.PaymentCurrency, incoterms: a.Incoterms,
-                shipTo: a.ShipTo, items: items, remarks: a.Remarks);
+                shipTo: GroupShipTo(docHeader, g) ?? a.ShipTo, items: items, remarks: a.Remarks,
+                quoteId: quoteIdForSo, quoteNo: quoteNoForSo, ownerId: payloadOwnerId);
             records.Add(record);
         }
 
@@ -609,9 +1321,15 @@ public class ZohoSalesOrderController(
         // ("data" array of one record per call).
         var envelope = new System.Text.Json.Nodes.JsonObject
         {
-            ["_target"] = "Zoho CRM — Sales Orders (POST /crm/v8/{module})",
+            ["_target"] = "Zoho CRM — Deal -> Quote -> Sales Orders (POST /crm/v8/{module})",
+            ["_deal"] = dealPart,
+            ["_quote"] = quotePart,
             ["_salesOrders"] = records.Count,
             ["data"] = records,
+            // Sent next to "data" on each Quote / Sales Order insert (the Deal insert sends none, so
+            // Zoho runs its usual automation for a new Deal).
+            ["trigger"] = new System.Text.Json.Nodes.JsonArray(
+                ZohoSalesOrderClient.InsertTriggers.Select(t => (System.Text.Json.Nodes.JsonNode?)t).ToArray()),
         };
         return Ok(envelope);
     }
