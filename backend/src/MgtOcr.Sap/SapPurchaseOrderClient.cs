@@ -24,7 +24,12 @@ public record SapPurchaseOrderItem(
     // The rate this item was priced at — PriceDetnExchangeRate, 33.50860 on PO 2230000031. SAP
     // uses it for an invoice that names this PO, because it is the rate the goods receipt
     // accrued at, so it is the figure the screen shows before anything is posted.
-    decimal ExchangeRate);
+    decimal ExchangeRate)
+{
+    public string PriceUnit { get; init; } = "";
+    public decimal PriceUnitNumerator { get; init; }
+    public decimal PriceUnitDenominator { get; init; }
+}
 
 /// <summary>One pricing element of a purchase order item, from to_PurchaseOrderPricingElement.
 ///
@@ -99,7 +104,12 @@ public class SapPurchaseOrderClient(AppConfig config, HttpClient httpClient)
                 GetString(el, "Plant") ?? "",
                 GetString(el, "TaxCode") ?? "",
                 Conditions(el),
-                ExchangeRateOf(el)))
+                ExchangeRateOf(el))
+            {
+                PriceUnit = GetString(el, "OrderPriceUnit") ?? "",
+                PriceUnitNumerator = GetDecimal(el, "OrderPriceUnitToOrderUnitNmrtr"),
+                PriceUnitDenominator = GetDecimal(el, "OrdPriceUnitToOrderUnitDnmntr"),
+            })
             .Where(x => x.Item.Length > 0)
             .ToList();
 

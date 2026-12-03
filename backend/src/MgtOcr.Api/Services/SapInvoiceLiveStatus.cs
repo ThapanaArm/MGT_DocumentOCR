@@ -13,11 +13,15 @@ public static class SapInvoiceLiveStatus
     /// costs: the document has to be reopened and sent again). Any other SupplierInvoiceStatus comes back
     /// as SAP sent it. null = SAP did not answer or the answer could not be read — callers keep what they
     /// had instead of guessing.</summary>
-    public static async Task<string?> ReadAsync(SapClient sap, string supplierInvoice, string fiscalYear)
+    public static async Task<string?> ReadAsync(SapClient sap, string supplierInvoice, string fiscalYear,
+        string? expectedReference = null, string? expectedCompany = null)
     {
         var (ok, body) = await sap.GetSupplierInvoiceAsync(supplierInvoice, fiscalYear);
         if (!ok)
         {
+            // A submission log can refer to a different tenant. A missing invoice here does not
+            // prove that a logged invoice was deleted.
+            if (expectedReference != null) return null;
             // The same test the send uses for "SAP no longer has it"; any other failure is unknown.
             return body.Contains("not found", StringComparison.OrdinalIgnoreCase)
                    || body.Contains("does not exist", StringComparison.OrdinalIgnoreCase)
@@ -29,6 +33,12 @@ public static class SapInvoiceLiveStatus
             using var response = JsonDocument.Parse(body);
             var header = response.RootElement.TryGetProperty("d", out var d) ? d : response.RootElement;
             if (header.ValueKind != JsonValueKind.Object) return null;
+            if (expectedReference != null
+                && (!header.TryGetProperty("SupplierInvoiceIDByInvcgParty", out var reference)
+                    || !string.Equals(reference.ToString().Trim(), expectedReference, StringComparison.OrdinalIgnoreCase)
+                    || !header.TryGetProperty("CompanyCode", out var company)
+                    || !string.Equals(company.ToString().Trim(), expectedCompany, StringComparison.OrdinalIgnoreCase)))
+                return null;
             var status = header.TryGetProperty("SupplierInvoiceStatus", out var st) ? st.ToString().Trim() : "";
             // A deleted draft (status 2), or a posted invoice cancelled in SAP: still there as a record,
             // but it no longer stands for the costs.

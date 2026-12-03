@@ -156,7 +156,8 @@ public class ReconciliationController(Db db, SapPurchaseOrderClient sapPo, SapCl
         public string? SupplierInvoiceStatus { get; set; }
     }
 
-    public record PoReconSummaryResult(string PurchaseOrder, int? DocId, List<ShippingSummaryRow> Shipping);
+    public record PoReconSummaryResult(string PurchaseOrder, int? DocId, List<ShippingSummaryRow> Shipping,
+        Dictionary<string, string> SubmissionStatuses);
 
     /// <summary>The newest shipping snapshot of one document, counted per condition (Local Handling /
     /// Fee / Excise Duty …) and per SAP supplier invoice, so the page can keep showing "51 shipping rows"
@@ -228,7 +229,36 @@ public class ReconciliationController(Db db, SapPurchaseOrderClient sapPo, SapCl
         foreach (var r in shipping)
             if (live.TryGetValue(r.SupplierInvoice + "/" + r.SupplierInvoiceYear, out var s)) r.SupplierInvoiceStatus = s;
 
-        return Ok(new PoReconSummaryResult(po, docId, shipping));
+        var submissionStatuses = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (docId is int id)
+        {
+            var submissions = await conn.QueryAsync<(string SapDocNo, string? PayloadJson)>("""
+                SELECT SapDocNo, PayloadJson FROM ocr.PostLog
+                WHERE DocId = @id AND Module IN ('AP', 'II') AND Success = 1 AND ISNULL(SapDocNo, '') <> ''
+                ORDER BY LogId DESC
+                """, new { id });
+            var snapshotNumbers = shipping.Select(row => row.SupplierInvoice).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var (no, payload) in submissions.DistinctBy(row => row.SapDocNo, StringComparer.OrdinalIgnoreCase))
+            {
+                if (snapshotNumbers.Contains(no) || string.IsNullOrWhiteSpace(payload)) continue;
+                try
+                {
+                    using var sent = JsonDocument.Parse(payload);
+                    var date = SapClient.SapDateIso(Str(sent.RootElement, "PostingDate"));
+                    var reference = Str(sent.RootElement, "SupplierInvoiceIDByInvcgParty")?.Trim();
+                    var company = Str(sent.RootElement, "CompanyCode")?.Trim();
+                    if (date.Length == 0 || string.IsNullOrEmpty(reference) || string.IsNullOrEmpty(company)) continue;
+                    if (await SapInvoiceLiveStatus.ReadAsync(sap, no, date[..4], reference, company) is { Length: > 0 } status)
+                        submissionStatuses[no] = status;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "[RECON] live status for submission {Inv} not read", no);
+                }
+            }
+        }
+
+        return Ok(new PoReconSummaryResult(po, docId, shipping, submissionStatuses));
     }
 
     private async Task<ReconResult> ReconcilePoAsync(string po, int? docId, string user)

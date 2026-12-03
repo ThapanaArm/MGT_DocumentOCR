@@ -1,4 +1,4 @@
-import type { PoReconSummary as PoReconData } from '../../api/documents';
+import type { PoReconSummary as PoReconData, SapInvoiceSubmission } from '../../api/documents';
 import { intFmt } from '../../utils/format';
 
 /* PO reconciliation summary — at the top of an AP document.
@@ -72,6 +72,9 @@ export function InvoiceStatusChip({ code }: { code: string | null }) {
 interface Props {
   po: string;
   data: PoReconData | null;
+  submissions: (SapInvoiceSubmission & { label: string })[];
+  invoiceStatuses: ReadonlyMap<string, string>;
+  hiddenInvoiceNos: ReadonlySet<string>;
   loading: boolean;
   error: string;
   /** A posted document shows the card even before any snapshot exists (then it says so). */
@@ -80,41 +83,51 @@ interface Props {
   onRefresh: () => void;
 }
 
-export default function PoReconSummary({ po, data, loading, error, posted, onRefresh }: Props) {
+export default function PoReconSummary({ po, data, submissions, invoiceStatuses, hiddenInvoiceNos, loading, error, posted, onRefresh }: Props) {
   // Rows without an SAP invoice number are left out (the endpoint already drops them).
   const shipping = (data?.shipping ?? [])
-    .filter((r) => r.supplierInvoice)
+    .map((r) => ({ ...r, supplierInvoiceStatus: invoiceStatuses.get(r.supplierInvoice ?? '') ?? r.supplierInvoiceStatus }))
+    .filter((r) => r.supplierInvoice && !hiddenInvoiceNos.has(r.supplierInvoice) && !statusOf(r.supplierInvoiceStatus).gone)
     .sort(
       (a, b) =>
         rank(a.conditionType) - rank(b.conditionType)
         || a.conditionType.localeCompare(b.conditionType)
         || (a.supplierInvoice ?? '').localeCompare(b.supplierInvoice ?? ''),
     );
-  // Rows still standing in SAP vs rows whose invoice was deleted / cancelled there since the snapshot.
-  const rows = shipping.reduce((s, r) => s + (statusOf(r.supplierInvoiceStatus).gone ? 0 : r.rowCount), 0);
-  const goneRows = shipping.reduce((s, r) => s + (statusOf(r.supplierInvoiceStatus).gone ? r.rowCount : 0), 0);
-  const parkedInvoices = [...new Set(shipping.filter((r) => statusOf(r.supplierInvoiceStatus).parked).map((r) => r.supplierInvoice))];
-  const goneInvoices = [...new Set(shipping.filter((r) => statusOf(r.supplierInvoiceStatus).gone).map((r) => r.supplierInvoice))];
+  // Count PO rows separately from SAP invoice numbers.
+  const rows = shipping.reduce((s, r) => s + r.rowCount, 0);
+  const reconciledInvoices = new Set(shipping.map((r) => r.supplierInvoice));
+  const submissionsOnly = submissions.filter((invoice) =>
+    !reconciledInvoices.has(invoice.sapDocNo) && !hiddenInvoiceNos.has(invoice.sapDocNo)).map((invoice) => ({
+    ...invoice,
+    liveStatus: invoiceStatuses.get(invoice.sapDocNo) ?? null,
+  })).filter((invoice) => !statusOf(invoice.liveStatus).gone);
+  const visibleStatuses = [
+    ...shipping.map((r) => ({ number: r.supplierInvoice, status: statusOf(r.supplierInvoiceStatus) })),
+    ...submissionsOnly.map((r) => ({ number: r.sapDocNo, status: statusOf(r.liveStatus) })),
+  ];
+  const parkedInvoices = [...new Set(visibleStatuses.filter((r) => r.status.parked).map((r) => r.number))];
+  const invoiceCount = reconciledInvoices.size + submissionsOnly.length;
 
   // Nothing saved yet and nothing to say: stay out of the way on a draft.
-  if (rows + goneRows === 0 && !error && !loading && !posted) return null;
+  if (invoiceCount === 0 && !error && !loading && !posted) return null;
 
   return (
     <div className="card">
       <div className="card-h">
         <h2>PO {po} — Shipping in SAP</h2>
         <div className="sp" />
-        {rows + goneRows > 0 && (
+        {invoiceCount > 0 && (
           <span
             style={{
-              ...(goneInvoices.length > 0 ? bad : parkedInvoices.length > 0 ? warn : ok),
+              ...(parkedInvoices.length > 0 ? warn : ok),
               fontWeight: 600,
               fontSize: 15,
             }}
           >
-            <i className={`fa-solid ${parkedInvoices.length + goneInvoices.length > 0 ? 'fa-triangle-exclamation' : 'fa-circle-check'}`} />{' '}
-            <b style={{ fontSize: 24, lineHeight: 1 }}>{intFmt(rows)}</b> rows in SAP
-            {goneRows > 0 && <> · {intFmt(goneRows)} deleted</>}
+            <i className={`fa-solid ${parkedInvoices.length > 0 ? 'fa-triangle-exclamation' : 'fa-circle-check'}`} />{' '}
+            <b style={{ fontSize: 24, lineHeight: 1 }}>{intFmt(invoiceCount)}</b> {invoiceCount === 1 ? 'invoice' : 'invoices'}
+            {rows > 0 && <> · {intFmt(rows)} {rows === 1 ? 'PO row' : 'PO rows'} in SAP</>}
           </span>
         )}
         <button className="btn" style={{ marginLeft: 12 }} onClick={onRefresh} disabled={loading}>
@@ -122,14 +135,6 @@ export default function PoReconSummary({ po, data, loading, error, posted, onRef
         </button>
       </div>
       <div className="card-b">
-        {goneInvoices.length > 0 && (
-          <p style={{ margin: '0 0 12px', fontWeight: 600, ...bad }}>
-            <i className="fa-solid fa-trash-can" /> Deleted in SAP — send again:{' '}
-            {goneInvoices.map((n, i) => (
-              <span key={n}>{i > 0 && ', '}<code>{n}</code></span>
-            ))}
-          </p>
-        )}
         {parkedInvoices.length > 0 && (
           <p style={{ margin: '0 0 12px', fontWeight: 600, ...warn }}>
             <i className="fa-solid fa-hand-point-right" /> Parked in SAP — open and Post:{' '}
@@ -138,7 +143,7 @@ export default function PoReconSummary({ po, data, loading, error, posted, onRef
             ))}
           </p>
         )}
-        {rows + goneRows > 0 && (
+        {invoiceCount > 0 && (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 12 }}>
             {shipping.map((r, i) => {
               const st = statusOf(r.supplierInvoiceStatus);
@@ -155,11 +160,25 @@ export default function PoReconSummary({ po, data, loading, error, posted, onRef
                 </div>
               );
             })}
+            {submissionsOnly.map((invoice) => (
+              <div key={invoice.sapDocNo} style={tile}>
+                <div style={{ fontSize: 14, fontWeight: 600 }}>
+                  {invoice.label || invoice.conditions.map((code) => SHORT[code.toUpperCase()] ?? code).join(' + ') || 'Supplier Invoice'}
+                </div>
+                <div style={{ fontSize: 22, fontWeight: 700, fontFamily: 'ui-monospace, Consolas, monospace' }}>
+                  {invoice.sapDocNo}
+                </div>
+                {invoice.liveStatus && <InvoiceStatusChip code={invoice.liveStatus} />}
+                <div className="hint">
+                  {invoice.liveStatus ? invoice.reference : `ส่งสำเร็จตามประวัติการส่ง${invoice.reference ? ` · ${invoice.reference}` : ''}`}
+                </div>
+              </div>
+            ))}
           </div>
         )}
         {loading && !data && <p className="hint" style={{ margin: 0 }}>Loading…</p>}
         {error && <p className="hint" style={{ margin: 0 }}>{error}</p>}
-        {!loading && !error && rows + goneRows === 0 && (
+        {!loading && !error && invoiceCount === 0 && (
           <p className="hint" style={{ margin: 0 }}>
             No shipping invoice in SAP yet — this fills in after the invoice is sent to SAP.
           </p>

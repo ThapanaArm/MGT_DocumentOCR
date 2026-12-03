@@ -77,7 +77,7 @@ import LineExtraModal from '../components/document/LineExtraModal';
 import MasterEditModal, {
   type MasterEditState,
 } from '../components/master/MasterEditModal';
-import SapDocTabs, { SAP_DELIVERY_COST_LABELS, screenTabs } from '../components/document/SapDocTabs';
+import SapDocTabs, { screenTabs } from '../components/document/SapDocTabs';
 import { api as apiClient, fetchBlobUrl,
   ApiError,
 } from '../api/client';
@@ -1284,7 +1284,8 @@ export default function DocumentPage() {
   const [sapInvStatus, setSapInvStatus] = useState<SapInvoiceStatusRow[] | null>(null);
   const [sapInvTick, setSapInvTick] = useState(0);
   const sapInvDocId =
-    doc && doc.status === 'POSTED' && (doc.module === 'AP' || doc.module === 'II') ? doc.docId : null;
+    doc && (doc.module === 'AP' || doc.module === 'II') && (doc.status === 'POSTED' || doc.sapDocNos?.length)
+      ? doc.docId : null;
   useEffect(() => {
     if (sapInvDocId == null) {
       setSapInvStatus(null);
@@ -2058,6 +2059,7 @@ export default function DocumentPage() {
           }
         }, invoiceSelection);
         setDoc(r.document);
+        setSapInvTick((t) => t + 1);
         // SAP refusing the document comes back as 200 with success = false (the attempt is
         // logged either way). Showing that as "Created successfully" sent people looking for a
         // document that was never created — and the stepper stayed on Step 2, because the
@@ -2100,11 +2102,39 @@ export default function DocumentPage() {
       }
     });
 
+  const sapInvoiceStatuses = new Map<string, string>();
+  for (const row of poRecon?.shipping ?? []) {
+    if (row.supplierInvoice && row.supplierInvoiceStatus)
+      sapInvoiceStatuses.set(row.supplierInvoice, row.supplierInvoiceStatus);
+  }
+  for (const [number, status] of Object.entries(poRecon?.submissionStatuses ?? {}))
+    sapInvoiceStatuses.set(number, status);
+  for (const row of sapInvStatus ?? []) sapInvoiceStatuses.set(row.sapDocNo, row.status);
+
+  const removedSapInvoiceNos = new Set([...sapInvoiceStatuses]
+    .filter(([, status]) => statusOf(status).gone).map(([number]) => number));
+  const apSapDocumentNos = doc.sapDocNos?.length ? doc.sapDocNos
+    : String(doc.sapDocNo ?? '').split(',').map((number) => number.trim()).filter(Boolean);
+  // The submission list is newest first. A successful resend only replaces the old
+  // invoice for the same vendor and reference.
+  const activeInvoiceKeys = new Set<string>();
+  const replacedInvoiceNos = new Set<string>();
+  for (const invoice of doc.sapInvoices ?? []) {
+    if (!invoice.vendor || !invoice.reference) continue;
+    const key = JSON.stringify([invoice.vendor, invoice.reference]);
+    if (activeInvoiceKeys.has(key)) replacedInvoiceNos.add(invoice.sapDocNo);
+    else if (!removedSapInvoiceNos.has(invoice.sapDocNo)) activeInvoiceKeys.add(key);
+  }
+  const hiddenSapInvoiceNos = new Set([...removedSapInvoiceNos, ...replacedInvoiceNos]);
+  const activeSapInvoiceNos = apSapDocumentNos.filter((number) => !hiddenSapInvoiceNos.has(number));
+  const pendingSapInvoiceNos = apSapDocumentNos.filter((number) =>
+    removedSapInvoiceNos.has(number) && !replacedInvoiceNos.has(number));
+
   const reopenDeletedAp = () =>
     guard(async () => {
       const sapDocNo = window.prompt(
         'Enter the SAP invoice number you deleted (for example, 5105600172):',
-        doc.sapDocNo || '',
+        pendingSapInvoiceNos[0] || doc.sapDocNo || '',
       )?.trim();
       if (!sapDocNo) return;
       if (!window.confirm(
@@ -3297,6 +3327,10 @@ export default function DocumentPage() {
   const invoiceLabel = (code: string) => [...new Set(doc.lines
     .filter(l => String(l.extra?.vendorCode || invoiceMainVendor) === code)
     .map(l => String(l.extra?.costType || '').trim()).filter(Boolean))].join(' + ');
+  const labeledSapSubmissions = (doc.sapInvoices ?? []).map((invoice) => {
+    const originalVendor = Object.keys(vendorSwapMap).find((code) => vendorSwapMap[code] === invoice.vendor);
+    return { ...invoice, label: invoiceLabel(invoice.vendor) || (originalVendor ? invoiceLabel(originalVendor) : '') };
+  });
   const foreignHeaderText = invoiceSelection && (h.glItems || []).some((g: Record<string, any>) =>
     String(g.vendorCode || invoiceMainVendor) !== vendorFilter && g.itemText && g.itemText === h.headerText);
   const selectedHeaderText = foreignHeaderText
@@ -3687,44 +3721,6 @@ export default function DocumentPage() {
     <>
       <Steps current={posted ? 3 : 2} isMgt={isMgt} />
 
-      {!!doc.sapInvoices?.length && (
-        <section className="card" aria-label="เอกสารที่สร้างใน SAP">
-          <div className="card-b">
-            <h3>เอกสารที่สร้างใน SAP</h3>
-            <div className="tw">
-              <table style={{ minWidth: 'auto' }}>
-                <thead>
-                  <tr>
-                    <th>เลข Supplier Invoice</th>
-                    <th>ประเภท</th>
-                    <th>Vendor</th>
-                    <th>Reference</th>
-                    <th>ยอดเงิน</th>
-                    <th>ผลตอนส่ง</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {doc.sapInvoices.map(invoice => {
-                    const labels = invoice.conditions.map(code => SAP_DELIVERY_COST_LABELS[code.toUpperCase()] ?? code);
-                    if (invoice.hasGoodsItems) labels.push('Goods');
-                    return (
-                      <tr key={invoice.sapDocNo}>
-                        <td><b>{invoice.sapDocNo}</b></td>
-                        <td>{labels.length ? labels.join(' + ') : '—'}</td>
-                        <td>{invoice.vendor || '—'}</td>
-                        <td>{invoice.reference || '—'}</td>
-                        <td>{invoice.amount ? fmtAmt(invoice.amount) + ' ' + invoice.currency : '—'}</td>
-                        <td>{invoice.parked ? 'สร้าง Draft (Parked)' : 'สร้างเอกสารสำเร็จ'}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </section>
-      )}
-
       {/* Map result panel */}
       {map &&
         (map.pass ? (
@@ -3776,13 +3772,19 @@ export default function DocumentPage() {
           // to work on until AP posts them (no journal entry yet, the deferred VAT is not booked). An
           // invoice deleted or cancelled in SAP holds them back too: the document has to be reopened
           // and sent again first.
-          const invoiceStatuses = sapInvStatus ?? [];
+          const invoiceStatuses = activeSapInvoiceNos.map((sapDocNo) => ({
+            sapDocNo,
+            label: labeledSapSubmissions.find((invoice) => invoice.sapDocNo === sapDocNo)?.label,
+            status: sapInvoiceStatuses.get(sapDocNo) ?? null,
+          }));
           const parkedNos = invoiceStatuses.filter((i) => statusOf(i.status).parked).map((i) => i.sapDocNo);
-          const goneNos = invoiceStatuses.filter((i) => statusOf(i.status).gone).map((i) => i.sapDocNo);
-          const waitingForPost = parkedNos.length > 0 || goneNos.length > 0;
+          const checkingParked = invoiceStatuses.some((i) => i.status == null
+            && doc.sapInvoices?.some((invoice) => invoice.sapDocNo === i.sapDocNo && invoice.parked));
+          const goneNos = pendingSapInvoiceNos;
+          const waitingForPost = parkedNos.length > 0 || goneNos.length > 0 || checkingParked;
           const sapDocumentNumbers =
-            (doc.module === 'AP' || doc.module === 'II') && doc.sapDocNos?.length
-              ? doc.sapDocNos.join(', ')
+            doc.module === 'AP' || doc.module === 'II'
+              ? activeSapInvoiceNos.join(', ') || '—'
               : doc.sapDocNo;
           return (
             <div className="result ok">
@@ -3796,7 +3798,11 @@ export default function DocumentPage() {
               {(doc.module === 'AP' || doc.module === 'II') && invoiceStatuses.length > 0 && (
                 <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 18px' }}>
                   {invoiceStatuses.map((i) => (
-                    <span key={i.sapDocNo}><code>{i.sapDocNo}</code> <InvoiceStatusChip code={i.status} /></span>
+                    <span key={i.sapDocNo}>
+                      {i.label && <strong>{i.label}{' '}</strong>}
+                      <code>{i.sapDocNo}</code>{' '}
+                      {i.status ? <InvoiceStatusChip code={i.status} /> : <span className="hint">ส่งสำเร็จ · รอตรวจสถานะ SAP</span>}
+                    </span>
                   ))}
                 </div>
               )}
@@ -3845,8 +3851,9 @@ export default function DocumentPage() {
                   </button>
                   {waitingForPost ? (
                     <span style={{ color: goneNos.length > 0 ? 'var(--danger, #e5484d)' : 'var(--warn, #b7791f)', fontWeight: 600 }}>
-                      {goneNos.length > 0 && <>ใบ {goneNos.join(', ')} ถูกลบ/ยกเลิกใน SAP — กด Reopen แล้วส่งใหม่{parkedNos.length > 0 ? ' · ' : ' '}</>}
+                      {goneNos.length > 0 && <>มีใบที่ถูกลบหรือยกเลิกใน SAP รอเปิดส่งใหม่{' '}</>}
                       {parkedNos.length > 0 && <>รอ AP Post {parkedNos.join(', ')} ใน SAP{' '}</>}
+                      {checkingParked && <>รอตรวจสถานะใบล่าสุดใน SAP{' '}</>}
                       <button className="btn" onClick={() => setSapInvTick((t) => t + 1)}>
                         <i className="fa-solid fa-rotate" /> Check again
                       </button>
@@ -3866,7 +3873,13 @@ export default function DocumentPage() {
 
       {poReconPo && (
         <PoReconSummary po={poReconPo} data={poRecon} loading={poReconLoading} error={poReconError} posted={posted}
-          onRefresh={() => setPoReconTick((t) => t + 1)} />
+          submissions={labeledSapSubmissions}
+          invoiceStatuses={sapInvoiceStatuses}
+          hiddenInvoiceNos={hiddenSapInvoiceNos}
+          onRefresh={() => {
+            setPoReconTick((t) => t + 1);
+            setSapInvTick((t) => t + 1);
+          }} />
       )}
 
       {partial && (doc.module === 'AP' || doc.module === 'II') && (

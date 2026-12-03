@@ -272,6 +272,7 @@ export interface PoReconSummary {
   purchaseOrder: string;
   docId: number | null;
   shipping: PoReconShippingRow[];
+  submissionStatuses?: Record<string, string>;
 }
 
 /** The shipping rows of a document's newest PO reconciliation snapshot, per condition and SAP invoice. */

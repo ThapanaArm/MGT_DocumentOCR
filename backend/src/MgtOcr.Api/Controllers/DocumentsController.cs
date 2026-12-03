@@ -2435,10 +2435,26 @@ public class DocumentsController(DocumentRepository repo, MasterRepository maste
             if (selection != null)
             {
                 var reference = selection.GetStr("reference");
-                if (split.Count != 1 || split[0].GetStr("SupplierInvoiceIDByInvcgParty") != reference
-                    || decimal.Round(Convert.ToDecimal(selection.Get("amount"), System.Globalization.CultureInfo.InvariantCulture), 2)
-                       != decimal.Parse(split[0].GetStr("InvoiceGrossAmount"), System.Globalization.CultureInfo.InvariantCulture))
-                    throw new HttpApiException(400, "The selected invoice reference or amount differs from the SAP payload. Review the invoice before sending.");
+                var ci = System.Globalization.CultureInfo.InvariantCulture;
+                var selectedAmount = decimal.Round(Convert.ToDecimal(selection.Get("amount"), ci), 2);
+                // Same three checks as before, but the message now says WHICH one failed and with what
+                // numbers, so the person (and support) can tell a real difference from a split bundle.
+                string? mismatch = null;
+                if (split.Count != 1)
+                    mismatch = $"payload ถูกแยกเป็น {split.Count} เอกสาร (ต้องเป็น 1): "
+                        + string.Join(" | ", split.Select(p => $"{p.GetStr("SupplierInvoiceIDByInvcgParty")} = {p.GetStr("InvoiceGrossAmount")} [{p.GetStr("_splitByTaxCode")}]"));
+                else if (split[0].GetStr("SupplierInvoiceIDByInvcgParty") != reference)
+                    mismatch = $"เลขอ้างอิงที่เลือก \"{reference}\" ≠ เลขอ้างอิงใน payload \"{split[0].GetStr("SupplierInvoiceIDByInvcgParty")}\"";
+                else
+                {
+                    var payloadAmount = decimal.Parse(split[0].GetStr("InvoiceGrossAmount"), ci);
+                    if (selectedAmount != payloadAmount)
+                        mismatch = $"ยอดที่เลือก {selectedAmount.ToString("N2", ci)} ≠ ยอดใน payload {payloadAmount.ToString("N2", ci)} "
+                            + $"(ต่าง {(selectedAmount - payloadAmount).ToString("N2", ci)})";
+                }
+                if (mismatch != null)
+                    throw new HttpApiException(400,
+                        "The selected invoice reference or amount differs from the SAP payload. Review the invoice before sending. " + mismatch);
             }
             if (heldBack.Count > 0) res["heldBack"] = heldBack;
             return (TestReference(split, doc), res);

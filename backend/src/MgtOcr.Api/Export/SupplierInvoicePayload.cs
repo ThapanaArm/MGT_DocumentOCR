@@ -501,7 +501,8 @@ public static class SupplierInvoicePayload
                         first["SupplierInvoiceItemAmount"] = F2(Math.Round(grp.Sum(r => Num(r.Get("SupplierInvoiceItemAmount"))), 2));
                         if (grp.All(r => r.Get("QuantityInPurchaseOrderUnit") != null))
                             first["QuantityInPurchaseOrderUnit"] = F3(Math.Round(grp.Sum(r => Num(r.Get("QuantityInPurchaseOrderUnit"))), 3));
-
+                        if (grp.All(r => r.Get("QtyInPurchaseOrderPriceUnit") != null))
+                            first["QtyInPurchaseOrderPriceUnit"] = F3(Math.Round(grp.Sum(r => Num(r.Get("QtyInPurchaseOrderPriceUnit"))), 3));
                     }
                 }
                 merged.Add(first);
@@ -1753,8 +1754,20 @@ public static class SupplierInvoicePayload
                     + "หรือกดดึงข้อมูล PO ใหม่ก่อนส่ง");
             if (hasQty)
             {
+                var priceUnit = Or(poIt?.PriceUnit.Trim() ?? "", unit);
+                var priceQty = lineQty;
+                if (!string.Equals(priceUnit, unit, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (poIt is null || poIt.PriceUnitNumerator <= 0 || poIt.PriceUnitDenominator <= 0)
+                        throw new MgtOcr.Core.HttpApiException(400,
+                            $"PO {poRef} item {r.Key.PoItem}: SAP did not return the conversion from order unit {unit} to price unit {priceUnit}.");
+                    // SAP's ratio converts price units to order units; invert it for the invoice.
+                    priceQty = lineQty * (double)poIt.PriceUnitDenominator / (double)poIt.PriceUnitNumerator;
+                }
                 costLine["QuantityInPurchaseOrderUnit"] = F3(lineQty);
                 costLine["PurchaseOrderQuantityUnit"] = unit;
+                costLine["QtyInPurchaseOrderPriceUnit"] = F3(priceQty);
+                costLine["PurchaseOrderPriceUnit"] = priceUnit;
             }
             result.Add(costLine);
         }
