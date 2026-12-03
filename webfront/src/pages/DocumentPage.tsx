@@ -608,6 +608,8 @@ export default function DocumentPage() {
   const { ocrProviders, loadOcrProviders, apDocCategories, loadApDocCategories, masters, loadMasters } =
     useMeta();
   const { me } = useOutletContext<{ me: Me | null }>();
+  // UserRole = Admin -- e.g. only Admin sees the Zoho "View payload" button and modal (3 Dec 2026).
+  const isAdmin = (me?.role ?? '').trim().toLowerCase() === 'admin';
 
   // Provider-agnostic document core (working doc, mapping result, and every edit that is the
   // same regardless of SAP vs Zoho). Everything else on this page -- loading, re-OCR, chat,
@@ -2397,6 +2399,7 @@ export default function DocumentPage() {
           shipTos={masters?.shiptos || []}
           salesOrg={salesOrg}
           posted={posted}
+          canViewPayload={isAdmin}
           onUseMaterial={async (lineIndex, item) => {
             await saveZohoMaterial(lineIndex, item);
             showToast('Saved the CustomerMaterial from Zoho — it will be used for this Sales Order');

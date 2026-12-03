@@ -131,10 +131,11 @@ public class ZohoSalesOrderController(
         // The person confirmed sending on a Deal whose Account isn't this document's customer
         // (a Deal picked through the manual name search). See the account check in BuildDefaultsAsync.
         bool AcceptOtherAccount = false,
-        // Ms_User.UserID of the Sales person CS picked as Owner of a NEW Deal (12 Nov 2026), from the
-        // Sales Organization 1000 list. The Zoho user is found by Email, then English name. Blank =
-        // the customer's Account Owner, as before. Ignored when the document already has a Deal.
-        // With several new Deals on one PO, the same Sales owns each of them.
+        // Ms_User.UserID of the Sales person CS picked (12 Nov 2026; any Deal since 2 Dec 2026), from the
+        // Sales Organization 1000 list. The Zoho user is found by Email, then English name. It owns every
+        // NEW Deal and the new Quote and Sales Orders of every Deal of the document; an existing Deal keeps
+        // its own Owner. Blank = as before: new Deal -> the customer's Account Owner, Quote / Sales Orders
+        // -> their Deal's Owner. With several Deals on one PO, the same Sales is used for all of them.
         string? SalesUserId = null,
         // itemNo -> Deal key per line (16 Nov 2026): a Zoho Deal id, or "__new__", "__new__2" ... Lines not
         // listed use their saved extra.zohoDeal, else DealId.
@@ -569,14 +570,16 @@ public class ZohoSalesOrderController(
     // customer's Account Owner has left), so check the owner before opening the Deal and tell CS to
     // pick the Sales person on the page. If Zoho's user list can't be read (e.g. the refresh token
     // lacks ZohoCRM.users.READ) the check is skipped and Zoho decides, as before.
-    // Megachem (12 Nov 2026): the Quote and Sales Orders belong to the same Sales as their Deal. The Deal
-    // Owner's Zoho user id: read off the Deal itself once it exists; for a Deal that Send will open,
-    // the Sales CS picked, else the customer's Account Owner (what BuildCreateRecordAsync uses).
-    // Null when it can't be read -- the record is then sent without an Owner, as before.
+    // Owner (Zoho user id) of the new Quote and Sales Orders. Megachem: they belong to the same Sales as
+    // their Deal (12 Nov 2026) -- unless CS picked a Sales on the page, which always wins (2 Dec 2026:
+    // "the Sales Employee must always be selectable; the default is right"). Otherwise: read off the Deal
+    // itself once it exists; for a Deal that Send will open, the customer's Account Owner (what
+    // BuildCreateRecordAsync uses). Null when it can't be read -- the record is then sent without an Owner.
     private async Task<string?> DealOwnerIdAsync(string? dealId, Assembled a)
     {
         static string? OwnerIdOf(JsonObject? rec) =>
             rec?["Owner"] is JsonObject o && o["id"] is JsonValue v && v.TryGetValue<string>(out var id) && !string.IsNullOrWhiteSpace(id) ? id : null;
+        if (!string.IsNullOrWhiteSpace(a.OwnerId)) return a.OwnerId;
         try
         {
             if (!string.IsNullOrWhiteSpace(dealId)) return OwnerIdOf(await dealClient.GetRecordAsync(dealId));
@@ -589,11 +592,18 @@ public class ZohoSalesOrderController(
         }
     }
 
-    // Zoho refused the Owner (e.g. that user was deactivated after the Deal was made).
-    private static bool OwnerRejected(ZohoUpsertResult r) =>
-        r.Status != "success" && (r.Message ?? "").Contains("field=Owner", StringComparison.OrdinalIgnoreCase);
+    // Zoho refused the Owner (e.g. that user was deactivated after the Deal was made). Zoho words it
+    // either "field=Owner" or "field=id, json_path=$.data[0].Owner.id" (seen 2 Dec 2026 on a Quote).
+    private static bool OwnerRejected(ZohoUpsertResult r)
+    {
+        if (r.Status == "success") return false;
+        var m = r.Message ?? "";
+        return m.Contains("field=Owner", StringComparison.OrdinalIgnoreCase)
+            || m.Contains(".Owner.id", StringComparison.OrdinalIgnoreCase)
+            || m.Contains(".Owner\"", StringComparison.OrdinalIgnoreCase);
+    }
 
-    // Ms_User Sales person (Sales Organization 1000) -> the Zoho user id for the new Deal's Owner.
+    // Sales person CS picked (ocr.AppUser, Sales Organization 1000) -> their Zoho user id.
     private async Task<string> ResolveSalesOwnerAsync(string salesUserId)
     {
         var sales = await userRepo.FindSalesUserAsync(salesUserId, ZohoAccountController.MgtSalesOrg)
@@ -826,9 +836,11 @@ public class ZohoSalesOrderController(
             }
             if (string.IsNullOrWhiteSpace(dealOwnerName))
                 dealOwnerError = "Responsible salesperson could not be determined.";
-            // A new Deal goes to the Account Owner: flag it when that user is not active in Zoho any
-            // more (Zoho would reject the Owner id), so CS picks the Sales person first (12 Nov 2026).
-            if (d.NewDeal && !string.IsNullOrWhiteSpace(dealOwnerId))
+            // The default owner (a new Deal: the Account Owner; an existing Deal: its Owner, which also owns
+            // the Quote / Sales Orders): flag it when that user is not active in Zoho any more (Zoho would
+            // reject the Owner id), so CS picks the Sales person first (12 Nov 2026; existing Deals too since
+            // 2 Dec 2026).
+            if (!string.IsNullOrWhiteSpace(dealOwnerId))
             {
                 try
                 {
@@ -837,7 +849,9 @@ public class ZohoSalesOrderController(
                 }
                 catch (Exception e) { log.LogWarning(e, "Preview: could not read the Zoho users"); }
                 if (dealOwnerActive == false)
-                    dealOwnerError = $"Account Owner \"{dealOwnerName}\" is not an active user in Zoho CRM. Pick the Sales person for the new Deal.";
+                    dealOwnerError = d.NewDeal
+                        ? $"Account Owner \"{dealOwnerName}\" is not an active user in Zoho CRM. Pick the Sales person for the new Deal."
+                        : $"Deal Owner \"{dealOwnerName}\" is not an active user in Zoho CRM. Pick the Sales person for the Quote and Sales Orders.";
             }
         }
         catch (Exception e)
@@ -909,7 +923,9 @@ public class ZohoSalesOrderController(
             log.LogWarning(e, "Preview: could not read the Payment Terms / Currency picklists from Zoho CRM");
         }
 
-        var ownerView = views.FirstOrDefault(v => v.D.NewDeal) ?? first;
+        // The owner shown above the Sales picker: a Deal whose default owner is inactive first (CS must
+        // pick), else the first new Deal (Account Owner), else the first Deal.
+        var ownerView = views.FirstOrDefault(v => v.OwnerActive == false) ?? views.FirstOrDefault(v => v.D.NewDeal) ?? first;
         return Ok(new
         {
             dealName = views.Count == 1 ? d.Deal.DealName : string.Join(" + ", views.Select(v => v.Label)),
@@ -1073,7 +1089,7 @@ public class ZohoSalesOrderController(
             SoItemNos: resolvedLines.Select(l => l.ItemNo).ToList(),
             NewDeal: d.NewDeal,
             QuoteRefs: d.QuoteRefs ?? [],
-            OwnerId: d.NewDeal && !string.IsNullOrWhiteSpace(body.SalesUserId) ? await ResolveSalesOwnerAsync(body.SalesUserId.Trim()) : null,
+            OwnerId: !string.IsNullOrWhiteSpace(body.SalesUserId) ? await ResolveSalesOwnerAsync(body.SalesUserId.Trim()) : null,
             QuoteSubject: ZohoSubjects.Quote(d.AccountName),
             AccountName: d.AccountName,
             DealCodes: d.DealCodes ?? [],
@@ -1527,6 +1543,9 @@ public class ZohoSalesOrderController(
     [HttpPost("sales-order/payload/{docId:int}")]
     public async Task<IActionResult> Payload(int docId, [FromBody] CreateSalesOrderRequest body)
     {
+        // Admin (UserRole = Admin) only (Megachem, 3 Dec 2026) -- the screen hides the button for everyone else.
+        if (!DepartmentAccess.IsAdmin(await currentUser.RequireAsync(HttpContext.RequestAborted)))
+            throw new HttpApiException(403, "Admin only");
         if (body is null)
             throw new HttpApiException(400, "A Deal must be selected first");
 

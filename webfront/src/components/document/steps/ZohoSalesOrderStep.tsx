@@ -44,6 +44,9 @@ interface Props {
   shipTos: Record<string, any>[];
   salesOrg: string;
   posted: boolean;
+  /** The "View payload" button and the "Payload to Send to Zoho CRM" modal are for UserRole = Admin
+   *  only (Megachem, 3 Dec 2026); the API refuses everyone else too. */
+  canViewPayload: boolean;
   onUseMaterial: (lineIndex: number, item: ZohoDealItem) => Promise<void>;
   /** Called after a successful Zoho send with the updated (now POSTED) document, so the page can
    *  flip to the posted state without a manual reload -- mirrors SapSalesOrderStep.onPosted. */
@@ -125,7 +128,7 @@ const EMPTY_HEADER: ZohoSalesOrderEditorHeader = {
 };
 
 const ZohoSalesOrderStep = forwardRef<SalesOrderStepHandle, Props>(function ZohoSalesOrderStep(
-  { doc, map, dealAssignment, deals, selectedShipTo, providers, uomRules, shipTos, salesOrg, posted, onUseMaterial, onPosted, onGroupShipTo },
+  { doc, map, dealAssignment, deals, selectedShipTo, providers, uomRules, shipTos, salesOrg, posted, canViewPayload, onUseMaterial, onPosted, onGroupShipTo },
   ref,
 ) {
   // itemNo -> Deal key of every line, sent with the preview / payload / send (the backend groups the
@@ -351,7 +354,8 @@ const ZohoSalesOrderStep = forwardRef<SalesOrderStepHandle, Props>(function Zoho
       // Preserve explicit clearing of Description instead of restoring the document's Remark.
       remarks: dirtyHeader.current.has('remarks') ? header.remarks : header.remarks || undefined,
       shipTo,
-      salesUserId: preview?.flow?.newDeal && salesUserId ? salesUserId : undefined,
+      // The picked Sales owns new Deals and the new Quote / Sales Orders of every Deal (2 Dec 2026).
+      salesUserId: salesUserId || undefined,
       lineDeals,
       newDealForecast: Object.fromEntries(dealKeys.filter(isNewDealKey)
         .filter((k) => newDealForecast[k]).map((k) => [k, newDealForecast[k]])),
@@ -472,7 +476,7 @@ const ZohoSalesOrderStep = forwardRef<SalesOrderStepHandle, Props>(function Zoho
   });
 
   const viewPayload = () => guard(async () => {
-    if (!selectedDealId) return;
+    if (!canViewPayload || !selectedDealId) return;
     setPayload(await getZohoSalesOrderPayload(doc.docId, selectedDealId, buildEdits()) as Record<string, unknown>);
   });
 
@@ -485,7 +489,7 @@ const ZohoSalesOrderStep = forwardRef<SalesOrderStepHandle, Props>(function Zoho
             docLines={doc.lines} dealOfItem={dealOfItem} dealLabel={dealLabel} dealByKey={(k) => dealOfKey(k, deals)} providers={providers} header={header}
             onHeaderChange={userEditHeader}
             lineEdits={lineEdits} onLineChange={userEditLine} onUseAiMatch={useAiMatch}
-            sending={sending} result={result} onSend={send} onViewPayload={viewPayload} posted={posted}
+            sending={sending} result={result} onSend={send} onViewPayload={canViewPayload ? viewPayload : undefined} posted={posted}
             shipToMissing={!hasShipTo}
             newDealForecast={newDealForecast}
             onNewDealForecast={(key, v) => setNewDealForecast((cur) => ({ ...cur, [key]: v }))}
@@ -494,7 +498,7 @@ const ZohoSalesOrderStep = forwardRef<SalesOrderStepHandle, Props>(function Zoho
             forecastMissing={forecastMissing}
             salesUserId={salesUserId}
             onOwnerChange={setSalesUserId}
-            ownerMissing={!!preview?.flow?.newDeal && preview.dealOwnerActive === false && !salesUserId}
+            ownerMissing={preview?.dealOwnerActive === false && !salesUserId}
             dateGroups={groups}
             posts={posts}
             groupShipTo={groupShipTo}
@@ -517,7 +521,7 @@ const ZohoSalesOrderStep = forwardRef<SalesOrderStepHandle, Props>(function Zoho
         onConfirm={() => void doSend(true)}
         onCancel={() => setConfirmOtherDeal(false)}
       />
-      <Modal open={payload != null} onClose={() => setPayload(null)}>
+      <Modal open={canViewPayload && payload != null} onClose={() => setPayload(null)}>
         <ModalHeader title="Payload to Send to Zoho CRM" onClose={() => setPayload(null)} />
         <div className="card-b">
           <p className="hint">Review the data prepared for submission.</p>

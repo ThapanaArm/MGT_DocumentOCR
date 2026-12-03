@@ -34,6 +34,7 @@ const MASTER = 'fa-solid fa-flag';
 const LOG = 'fa-solid fa-clock-rotate-left';
 const AUDIT = 'fa-solid fa-clipboard-check';
 const ARCHIVE = 'fa-solid fa-cloud-arrow-up';
+const USERS = 'fa-solid fa-users';
 
 export const navSections: NavSection[] = [
   {
@@ -65,6 +66,7 @@ export const navSections: NavSection[] = [
       { label: 'SAP Submission History', to: '/log', icon: LOG },
       { label: 'Activity Log', to: '/audit-log', icon: AUDIT },
       { label: 'SharePoint Archive', to: '/admin/sharepoint', icon: ARCHIVE, adminOnly: true },
+      { label: 'Users', to: '/admin/users', icon: USERS, adminOnly: true },
     ],
   },
 ];

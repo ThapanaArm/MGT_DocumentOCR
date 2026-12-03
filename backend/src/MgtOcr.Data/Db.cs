@@ -66,6 +66,14 @@ public class Db(DbConnectionFactory factory)
         return await conn.ExecuteAsync(sql, param);
     }
 
+    // A write batch that ends with a SELECT (e.g. counts of what it changed). Not auto-retried,
+    // same rule as ExecuteAsync.
+    public async Task<dynamic?> QueryOneWriteAsync(string sql, object? param = null, CancellationToken ct = default)
+    {
+        await using var conn = await factory.OpenAsync(ct);
+        return await conn.QueryFirstOrDefaultAsync(sql, param);
+    }
+
     // Mirrors insert_returning_id(): caller's SQL ends with "; SELECT SCOPE_IDENTITY();".
     public async Task<int> InsertReturningIdAsync(string sql, object? param = null, CancellationToken ct = default)
     {

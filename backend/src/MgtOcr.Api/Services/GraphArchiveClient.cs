@@ -108,6 +108,84 @@ public class GraphArchiveClient(AppConfig config, IHttpClientFactory httpFactory
         return string.Join('/', parts);
     }
 
+    /// <summary>The customer code of a "{Code}_{Name}" folder name: the part before the first "_",
+    /// or the whole name when it has no "_". Blank when there is nothing usable.</summary>
+    public static string CodeOfCustomerFolder(string folderName)
+    {
+        var s = (folderName ?? "").Trim();
+        var i = s.IndexOf('_');
+        return (i >= 0 ? s[..i] : s).Trim();
+    }
+
+    // Codes compare case-insensitively; an all-digit code also matches with or without leading zeros
+    // (SAP may show 0001001050 where the folder says 1001050).
+    private static bool SameCode(string a, string b)
+    {
+        a = a.Trim(); b = b.Trim();
+        if (a == "" || b == "") return false;
+        if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase)) return true;
+        return a.All(char.IsAsciiDigit) && b.All(char.IsAsciiDigit) && a.TrimStart('0') == b.TrimStart('0');
+    }
+
+    /// <summary>Megachem, 2 Dec 2026: the customer folder in SharePoint is found by its CODE, not its name.
+    /// The folders are named "{Code}_{Name}", and the name written there by hand (or by an older post)
+    /// often differs from today's Zoho / SAP name, which used to create a second folder for the same
+    /// customer. This lists the folder that holds the customer folders and, when one of them carries the
+    /// same code ("{Code}" or "{Code}_..."), puts its real name into <paramref name="remotePath"/>.
+    /// No such folder, or the parent folder does not exist yet -> the path is returned unchanged and the
+    /// upload creates "{Code}_{Name}". Any other Graph error is thrown, so the upload is retried later
+    /// instead of creating a duplicate folder.</summary>
+    public async Task<string> UseExistingCustomerFolderAsync(SharePointTarget t, string remotePath, string customerFolder, CancellationToken ct)
+    {
+        var parts = remotePath.Split('/').ToList();
+        var segment = SafeName(customerFolder ?? "");
+        // The customer folder is never the file name (last part); take its last occurrence before it.
+        var idx = parts.Count > 1 ? parts.LastIndexOf(segment, parts.Count - 2) : -1;
+        var code = CodeOfCustomerFolder(segment);
+        if (idx < 0 || code == "" || code == "_Unknown") return remotePath;
+
+        var parent = string.Join('/', parts.Take(idx).Select(Seg));
+        var token = await TokenAsync(t, ct);
+        var http = Http();
+        var url = parent == ""
+            ? $"https://graph.microsoft.com/v1.0/drives/{t.DriveId}/root/children?$select=name,folder&$top=999"
+            : $"https://graph.microsoft.com/v1.0/drives/{t.DriveId}/root:/{parent}:/children?$select=name,folder&$top=999";
+
+        var matches = new List<string>();
+        while (!string.IsNullOrEmpty(url))
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var res = await http.SendAsync(req, ct);
+            var body = await res.Content.ReadAsStringAsync(ct);
+            if (res.StatusCode == System.Net.HttpStatusCode.NotFound) return remotePath;   // parent not created yet
+            if (!res.IsSuccessStatusCode)
+                throw new InvalidOperationException($"Graph folder lookup failed ({(int)res.StatusCode}): {Trim(body)}");
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("value", out var items))
+                foreach (var it in items.EnumerateArray())
+                {
+                    if (!it.TryGetProperty("folder", out _)) continue;   // files are not customer folders
+                    var name = it.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                    if (SameCode(CodeOfCustomerFolder(name), code)) matches.Add(name);
+                }
+            url = doc.RootElement.TryGetProperty("@odata.nextLink", out var next) ? next.GetString() : null;
+        }
+
+        if (matches.Count == 0) return remotePath;
+        // Same name as built -> nothing to change. Several folders with one code -> the oldest-looking
+        // (alphabetical first) is used, and it is logged so someone can merge them by hand.
+        var pick = matches.FirstOrDefault(m => string.Equals(m, segment, StringComparison.OrdinalIgnoreCase))
+            ?? matches.OrderBy(m => m, StringComparer.OrdinalIgnoreCase).First();
+        if (matches.Count > 1)
+            log.LogWarning("SharePoint has {Count} folders for customer code {Code} under {Parent}: {Names} - using {Pick}",
+                matches.Count, code, string.Join('/', parts.Take(idx)), string.Join(" | ", matches), pick);
+        if (!string.Equals(pick, segment, StringComparison.Ordinal))
+            log.LogInformation("Customer folder by code {Code}: using existing \"{Pick}\" instead of \"{Built}\"", code, pick, segment);
+        parts[idx] = pick;
+        return string.Join('/', parts);
+    }
+
     public async Task<GraphUploadResult> UploadAsync(SharePointTarget t, string localPath, string remotePath, CancellationToken ct)
     {
         var fi = new FileInfo(localPath);

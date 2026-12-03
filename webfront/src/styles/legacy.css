@@ -721,12 +721,15 @@
 @media(max-width:600px){.so-counts{grid-template-columns:1fr}
   .so-counts>div{border-right:0;border-bottom:1px solid var(--line)}.so-counts>div:last-child{border-bottom:0}}
 
-/* Send bar: no green fill (Megachem, 19 Nov 2026) -- the green Send button got lost on it; a plain
-   bordered row lets the button stand out. */
-.so-send{background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:var(--r4);
+/* Send bar: back to the dark green-to-black panel (Megachem, 2 Dec 2026 -- "dark like before";
+   reverts the 19 Nov plain bordered row). The Send button gets a light ring so it does not get
+   lost on the dark green, which was the reason for the 19 Nov change. */
+.so-send{background:linear-gradient(135deg,var(--gr1600) 0%,#0c1f17 100%);color:#fff;border:0;border-radius:var(--r4);
          padding:var(--sp-4) var(--sp-4);display:flex;align-items:center;justify-content:space-between;gap:var(--sp-4);
          flex-wrap:wrap;margin-top:var(--sp-4)}
-.so-send b{font-size:var(--fs-5);color:var(--text)}
+.so-send b{font-size:var(--fs-5);color:#fff}
+.so-send .hint{color:rgba(255,255,255,.75)}
+.so-send .btn.primary{box-shadow:0 0 0 2px rgba(255,255,255,.85)}
 /* Status text next to the Send buttons: takes the rest of the row and wraps inside it, so the
    title and the hint line stay aligned together (a long hint used to push the block onto its own
    line with only the title right-aligned). */

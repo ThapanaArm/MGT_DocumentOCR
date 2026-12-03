@@ -21,6 +21,7 @@ function pageTitle(pathname: string): string {
   if (pathname.startsWith('/audit-log')) return 'Log';
   if (pathname.startsWith('/log')) return 'SAP Submission History';
   if (pathname.startsWith('/admin/sharepoint')) return 'SharePoint Archive';
+  if (pathname.startsWith('/admin/users')) return 'Users';
   return '';
 }
 
@@ -33,6 +34,7 @@ function pageDescription(pathname: string): string {
   if (pathname.startsWith('/audit-log')) return 'Who changed what, and when.';
   if (pathname.startsWith('/log')) return 'What was sent to SAP and what SAP replied.';
   if (pathname.startsWith('/admin/sharepoint')) return 'Check the SharePoint connection and the files archived after posting.';
+  if (pathname.startsWith('/admin/users')) return 'Users who can sign in to this site, copied from the Datawarehouse, and recent sign-ins.';
   return 'MGT Document OCR workspace';
 }
 

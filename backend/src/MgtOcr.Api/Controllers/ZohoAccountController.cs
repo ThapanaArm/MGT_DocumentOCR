@@ -31,7 +31,8 @@ public class ZohoAccountController(ZohoAccountClient client, ZohoClient zoho, Zo
     }
 
     // GET /api/zoho/sales — the Sales list for the owner of a NEW Deal (12 Nov 2026): active users of
-    // Sales Organization 1000 (MGT) from MGT_Datawarehouse.dbo.Ms_User, English name (FullName) +
+    // Sales Organization 1000 (MGT) from OCR's copy of the users (ocr.AppUser, synced from
+    // MGT_Datawarehouse.dbo.Ms_User at 23:30 / Admin Sync), English name (FullName) +
     // Email. On Send the Zoho user is found by Email, then by name (ZohoSalesOrderController).
     public const string MgtSalesOrg = "1000";
 

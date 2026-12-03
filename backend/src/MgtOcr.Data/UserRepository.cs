@@ -4,19 +4,24 @@ using MgtOcr.Core.Config;
 
 namespace MgtOcr.Data;
 
-// Reads the shared user master that other internal systems also use:
-//   MGT_Datawarehouse.dbo.Ms_User        — the person, their role and whether they are still active
-//   MGT_Datawarehouse.dbo.Ms_UserCompany — which company (or companies) they belong to
-//   MGT_Datawarehouse.dbo.Ms_Company     — CompanyID -> SAP CompanyCode
+// Users who may sign in to OCR.
 //
-// Same SQL Server instance as MGT_Document_OCR, so it is reached with a three-part name over the
-// existing connection rather than a second connection string. OCR only reads this table.
+// Since sql/50_user_sync.sql (2 Dec 2026) OCR keeps its OWN copy of them in this OCR database:
+//   ocr.AppUser        — the person, their role and whether they may still sign in
+//   ocr.AppUserCompany — which company (or companies) they belong to
+// copied from the shared user master that other internal systems also use (source of truth):
+//   MGT_Datawarehouse.dbo.Ms_User / Ms_UserCompany / Ms_Company
+// RULE (2 Dec 2026): OCR reads MGT_Datawarehouse ONLY while syncing users — the nightly 23:30 run and
+// the Admin "Sync" button (UserRepository.Sync.cs, FindUnhashedPasswordsAsync). Sign-in, the current
+// user, the Sales Employee lists and the MGT Deal-owner Sales list all read OCR's copy.
+// Each OCR database only receives the users of its own company (CompanyId below), so every row in
+// ocr.AppUser belongs to this installation's company.
 //
-// Two ways to resolve the current user:
+// Two ways to resolve the current user (both read the OCR copy):
 //   FindByEmailAsync  — for Microsoft SSO, whose token only carries an e-mail.
 //   FindByUserIdAsync — for password login, where identity is the row that was just password-verified
 //                       (UserID), so it works even for accounts that have no e-mail on file.
-/// <summary>A Sales person from Ms_User (MGT new-Deal owner picker): UserID, English name (FullName), Email.</summary>
+/// <summary>A Sales person (MGT new-Deal owner picker): UserID, English name (FullName), Email.</summary>
 public record SalesUser(string UserId, string Name, string? Email, string? Department);
 
 public partial class UserRepository(Db db, AppConfig config)
@@ -32,7 +37,12 @@ public partial class UserRepository(Db db, AppConfig config)
     [GeneratedRegex(@"^[A-Za-z0-9_]{1,128}$")]
     private static partial Regex SafeIdentifier();
 
-    private const string UserColumns =
+    // Ms_Company.CompanyID of this installation: 1 = MGT, 2 = Green Leaf (GLC).
+    public string CompanyId => string.IsNullOrWhiteSpace(config.UserCompanyId)
+        ? (DeploymentCompany.IsMgt ? "1" : "2")
+        : config.UserCompanyId.Trim();
+
+    private const string LocalColumns =
         "UserID, Username, FullName, UserRole, Email, TokenEmail, " +
         "Department, Position, SalesOrganization, Division, Tier, TokenVersion";
 
@@ -44,11 +54,10 @@ public partial class UserRepository(Db db, AppConfig config)
         if (key.Length == 0) return null;
 
         var row = await db.QueryOneAsync($@"
-            SELECT TOP 1 {UserColumns}
-            FROM {UserDb}.dbo.Ms_User
-            WHERE IsActive = 1
-              AND (LOWER(LTRIM(RTRIM(CAST(ISNULL(Email, '') AS NVARCHAR(256))))) = @key
-                OR LOWER(LTRIM(RTRIM(CAST(ISNULL(TokenEmail, '') AS NVARCHAR(256))))) = @key)", new { key }, ct);
+            SELECT TOP 1 {LocalColumns}
+            FROM ocr.AppUser
+            WHERE IsActive = 1 AND (EmailKey = @key OR TokenEmailKey = @key)
+            ORDER BY UserID", new { key }, ct);
 
         return await BuildAsync(row, ct);
     }
@@ -56,36 +65,56 @@ public partial class UserRepository(Db db, AppConfig config)
     // Identity for the password path — no e-mail required.
     public async Task<CurrentUser?> FindByUserIdAsync(string userId, CancellationToken ct = default)
     {
-        var key = (userId ?? "").Trim();
-        if (key.Length == 0) return null;
+        if (!int.TryParse((userId ?? "").Trim(), out var uid)) return null;
 
         var row = await db.QueryOneAsync($@"
-            SELECT TOP 1 {UserColumns}
-            FROM {UserDb}.dbo.Ms_User
-            WHERE IsActive = 1 AND CAST(UserID AS NVARCHAR(50)) = @key", new { key }, ct);
+            SELECT TOP 1 {LocalColumns}
+            FROM ocr.AppUser
+            WHERE IsActive = 1 AND UserID = @uid", new { uid }, ct);
 
         return await BuildAsync(row, ct);
     }
 
-    // Sales Employee list for the GLC Sales Order per-line picker: every active user who has a SAP
-    // Person ID on file (Ms_User.PersonID). Code = PersonID (the SAP custom value stamped on the SO
-    // item field YY1_SDSalesEmployeeI_SDI), Text = the person's name. IT maintains PersonID on the
-    // same shared user master used for login, so this list stays in step with staff automatically.
+    // Sales Employee list for the GLC Sales Order per-line picker: every active user of this company
+    // who has a SAP Person ID (Ms_User.PersonID, copied to ocr.AppUser by the sync). Code = PersonID
+    // (the SAP custom value stamped on the SO item field YY1_SDSalesEmployeeI_SDI), Text = the
+    // person's name. Someone IT gives a PersonID appears after the next sync (23:30 or the button).
     // Returns Code + Text rows, same shape the SysDataMapping-based lookups used before.
     public async Task<IEnumerable<dynamic>> GetSalesEmployeesAsync(CancellationToken ct = default) =>
-        await db.QueryAsync($@"
-            SELECT LTRIM(RTRIM(CAST(PersonID AS NVARCHAR(50)))) AS Code,
+        await db.QueryAsync(@"
+            SELECT LTRIM(RTRIM(PersonID)) AS Code,
                    COALESCE(NULLIF(LTRIM(RTRIM(FullName)), ''), Username) AS [Text],
-                   NULLIF(LTRIM(RTRIM(CAST(Division AS NVARCHAR(50)))), '') AS Division
-            FROM {UserDb}.dbo.Ms_User
+                   NULLIF(LTRIM(RTRIM(Division)), '') AS Division
+            FROM ocr.AppUser
             WHERE IsActive = 1
-              AND PersonID IS NOT NULL
-              AND LTRIM(RTRIM(CAST(PersonID AS NVARCHAR(50)))) <> ''
+              AND PersonID IS NOT NULL AND LTRIM(RTRIM(PersonID)) <> ''
             ORDER BY [Text]", new { }, ct);
 
+    // PersonID -> Division (ocr.AppUser, copied from Ms_User) for every active user that has both. Used as the SAP Sales
+    // Group of a GLC Sales Order: the header SalesGroup is the Division of the FIRST line's Sales
+    // Employee (the person stamped on YY1_SDSalesEmployeeI_SDI).
+    public async Task<Dictionary<string, string>> GetDivisionsByPersonIdAsync(CancellationToken ct = default)
+    {
+        var rows = await db.QueryAsync(@"
+            SELECT LTRIM(RTRIM(PersonID)) AS PersonID, LTRIM(RTRIM(Division)) AS Division
+            FROM ocr.AppUser
+            WHERE IsActive = 1
+              AND PersonID IS NOT NULL AND LTRIM(RTRIM(PersonID)) <> ''
+              AND Division IS NOT NULL AND LTRIM(RTRIM(Division)) <> ''", new { }, ct);
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in rows)
+        {
+            string pid = r.PersonID, div = r.Division;
+            map.TryAdd(pid, div);
+        }
+        return map;
+    }
+
     // Sales list for the MGT new-Deal owner picker (12 Nov 2026): active users of one Sales
-    // Organization (MGT = 1000) whose Department is "Sales" only. FullName is the person's English name, as kept in Zoho CRM; the
-    // Zoho user is found by Email first, then by that name (ZohoClient.FindActiveUserAsync).
+    // Organization (MGT = 1000) whose Department is "Sales" only. FullName is the person's English
+    // name, as kept in Zoho CRM; the Zoho user is found by Email first, then by that name
+    // (ZohoClient.FindActiveUserAsync). Reads OCR's copy (ocr.AppUser) — a new sales person appears
+    // after the next user sync (23:30 or the Admin button).
     public async Task<List<SalesUser>> GetSalesUsersAsync(string salesOrg, CancellationToken ct = default) =>
         (await db.QueryAsync(SalesUserSql(""), new { salesOrg }, ct)).Select(ToSalesUser).ToList();
 
@@ -96,15 +125,15 @@ public partial class UserRepository(Db db, AppConfig config)
         return row is null ? null : ToSalesUser((object)row);
     }
 
-    private string SalesUserSql(string extraWhere) => $@"
+    private static string SalesUserSql(string extraWhere) => $@"
             SELECT CAST(UserID AS NVARCHAR(50)) AS UserId,
                    COALESCE(NULLIF(LTRIM(RTRIM(FullName)), ''), Username) AS Name,
-                   NULLIF(LTRIM(RTRIM(CAST(ISNULL(Email, '') AS NVARCHAR(256)))), '') AS Email,
-                   NULLIF(LTRIM(RTRIM(CAST(ISNULL(Department, '') AS NVARCHAR(100)))), '') AS Department
-            FROM {UserDb}.dbo.Ms_User
+                   NULLIF(LTRIM(RTRIM(Email)), '') AS Email,
+                   NULLIF(LTRIM(RTRIM(Department)), '') AS Department
+            FROM ocr.AppUser
             WHERE IsActive = 1
-              AND LTRIM(RTRIM(CAST(SalesOrganization AS NVARCHAR(50)))) = @salesOrg
-              AND LTRIM(RTRIM(CAST(ISNULL(Department, '') AS NVARCHAR(100)))) = 'Sales'
+              AND LTRIM(RTRIM(ISNULL(SalesOrganization, ''))) = @salesOrg
+              AND LTRIM(RTRIM(ISNULL(Department, ''))) = 'Sales'
               {extraWhere}
             ORDER BY Name";
 
@@ -117,39 +146,18 @@ public partial class UserRepository(Db db, AppConfig config)
             string.IsNullOrWhiteSpace(email) ? null : email, string.IsNullOrWhiteSpace(dept) ? null : dept);
     }
 
-    // PersonID -> Ms_User.Division for every active user that has both. Used as the SAP Sales
-    // Group of a GLC Sales Order: the header SalesGroup is the Division of the FIRST line's Sales
-    // Employee (the person stamped on YY1_SDSalesEmployeeI_SDI).
-    public async Task<Dictionary<string, string>> GetDivisionsByPersonIdAsync(CancellationToken ct = default)
-    {
-        var rows = await db.QueryAsync($@"
-            SELECT LTRIM(RTRIM(CAST(PersonID AS NVARCHAR(50)))) AS PersonID,
-                   LTRIM(RTRIM(CAST(Division AS NVARCHAR(50)))) AS Division
-            FROM {UserDb}.dbo.Ms_User
-            WHERE IsActive = 1
-              AND PersonID IS NOT NULL AND LTRIM(RTRIM(CAST(PersonID AS NVARCHAR(50)))) <> ''
-              AND Division IS NOT NULL AND LTRIM(RTRIM(CAST(Division AS NVARCHAR(50)))) <> ''", new { }, ct);
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var r in rows)
-        {
-            string pid = r.PersonID, div = r.Division;
-            map.TryAdd(pid, div);
-        }
-        return map;
-    }
-
     private async Task<CurrentUser?> BuildAsync(dynamic? row, CancellationToken ct)
     {
         if (row is null) return null;
         var u = (IDictionary<string, object?>)row;
         var userId = Str(u, "UserID");
+        var uid = Int(u, "UserID");
 
-        var companyRows = await db.QueryAsync($@"
-            SELECT c.CompanyID, c.CompanyCode, c.CompanyName, uc.IsPrimary
-            FROM {UserDb}.dbo.Ms_UserCompany uc
-            JOIN {UserDb}.dbo.Ms_Company c ON c.CompanyID = uc.CompanyID
-            WHERE uc.UserID = @userId
-            ORDER BY uc.IsPrimary DESC, c.CompanyID", new { userId }, ct);
+        var companyRows = await db.QueryAsync(@"
+            SELECT CompanyID, CompanyCode, CompanyName, IsPrimary
+            FROM ocr.AppUserCompany
+            WHERE UserID = @uid
+            ORDER BY IsPrimary DESC, CompanyID", new { uid }, ct);
 
         var companies = new List<UserCompany>();
         foreach (var cr in companyRows)
@@ -158,6 +166,10 @@ public partial class UserRepository(Db db, AppConfig config)
             companies.Add(new UserCompany(
                 Str(c, "CompanyID"), Str(c, "CompanyCode"), Str(c, "CompanyName"), Bool(c, "IsPrimary")));
         }
+
+        // Only this installation's company may use it (the sync never copies anyone else, but a
+        // person moved to the other company keeps an old row until the next sync — refuse them here).
+        if (!companies.Any(c => c.CompanyId == CompanyId)) return null;
 
         // Real address from the row (Email, then TokenEmail) — may be empty for password-only accounts.
         var email = Str(u, "Email");
@@ -177,6 +189,9 @@ public partial class UserRepository(Db db, AppConfig config)
             Tier = Str(u, "Tier"),
             TokenVersion = Str(u, "TokenVersion"),
             Companies = companies,
+            // On this site the person works as this site's company, even if their primary company
+            // in Ms_UserCompany is the other one.
+            ActiveCompanyId = CompanyId,
         };
     }
 

@@ -184,6 +184,16 @@ public class AppConfig
     // Database holding the shared user master (Ms_User / Ms_UserCompany / Ms_Company). Same SQL
     // Server instance as the OCR database, reached with a three-part name.
     public string UserDatabase { get; init; } = "MGT_Datawarehouse";
+    // Ms_Company.CompanyID whose users this OCR installation copies into ocr.AppUser and lets sign
+    // in (1 = MGT, 2 = Green Leaf/GLC). Blank = follow DeploymentCompany (MGT -> 1, GLC -> 2).
+    // Config key: AzureAd:UserCompanyId. See sql/50_user_sync.sql.
+    public string UserCompanyId { get; init; } = "";
+    // Nightly full sync of ocr.AppUser from MGT_Datawarehouse (UserAutoSyncWorker): on by default,
+    // every day at UserAutoSyncTime (HH:mm) in UserAutoSyncTimeZone. Config keys:
+    // Users:AutoSyncEnabled / Users:AutoSyncTime / Users:AutoSyncTimeZone.
+    public bool UserAutoSyncEnabled { get; init; } = true;
+    public string UserAutoSyncTime { get; init; } = "23:30";
+    public string UserAutoSyncTimeZone { get; init; } = "Asia/Bangkok";
     // Development-only: act as this Ms_User while the Entra app registration does not exist yet.
     // Ignored the moment a tenant is configured, and Program.cs refuses to start without one
     // outside Development.

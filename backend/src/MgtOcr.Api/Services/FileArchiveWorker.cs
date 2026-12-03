@@ -63,6 +63,11 @@ public class FileArchiveWorker(AppConfig config, FileArchiveRepository repo, Gra
                     && string.Equals(c.Module, "SO", StringComparison.OrdinalIgnoreCase);
                 var remote = GraphArchiveClient.BuildRemotePath(target, c.CompanyCode, c.Module, c.PostedAt, local, c.SubPath,
                     remoteFileName: namedSalesOrder ? c.FileName : null);
+                // The customer folder ("{Code}_{Name}", last part of SubPath) is matched by its code, so an
+                // existing folder with another spelling of the name is reused (Megachem, 2 Dec 2026).
+                var customerFolder = c.SubPath?.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
+                if (!string.IsNullOrWhiteSpace(customerFolder))
+                    remote = await graph.UseExistingCustomerFolderAsync(target, remote, customerFolder, ct);
                 var r = await graph.UploadAsync(target, local, remote, ct);
                 await repo.MarkDoneAsync(c, r.ItemId, r.RemotePath, r.WebUrl);
             }

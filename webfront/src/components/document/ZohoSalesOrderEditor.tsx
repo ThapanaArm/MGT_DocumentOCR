@@ -19,10 +19,13 @@ import type { SoGroupState } from '../../api/documents';
 import SoGroupPanel, { groupStatus, type GroupShipToControl } from './SoGroupPanel';
 import MaterialSearchSelect from './MaterialSearchSelect';
 
-/* Sales person (Owner) of the NEW Deal (12 Nov 2026), picked from the MGT Sales list (Ms_User,
-   Sales Organization 1000). Defaults to the customer's Account Owner; when that user is not active in
-   Zoho any more (Zoho rejects the Owner id), CS must pick someone before Send. On Send the backend
-   finds the Zoho user by Email, then English name. An existing Deal keeps its own Owner (read-only). */
+/* Responsible Sales, picked from the MGT Sales list (Sales Organization 1000, Department Sales).
+   Always selectable (Megachem, 2 Dec 2026 -- was only for a NEW Deal). Left on the default:
+   a new Deal goes to the customer's Account Owner, and the Quote / Sales Orders to their Deal's Owner,
+   as before. When CS picks someone, that Sales owns the new Deal(s) and the new Quote and Sales Orders
+   of every Deal; an existing Deal keeps its own Owner in Zoho. When the default owner is not active in
+   Zoho any more (Zoho rejects the Owner id), CS must pick someone before Send. On Send the backend finds
+   the Zoho user by Email, then English name. */
 function DealOwnerPicker({ preview, salesUserId, onChange, posted }: {
   preview: ZohoSalesOrderPreview;
   salesUserId: string;
@@ -42,6 +45,8 @@ function DealOwnerPicker({ preview, salesUserId, onChange, posted }: {
   }, []);
 
   const accountOwnerInactive = preview.dealOwnerActive === false;
+  const newDeal = !!preview.flow?.newDeal;
+  const defaultLabel = `${newDeal ? 'Account Owner' : 'Deal Owner'}${preview.dealOwnerName ? `: ${preview.dealOwnerName}` : ''}`;
 
   // Compact (12 Nov 2026): the Responsible Sales box with just a labelled dropdown, plus one short
   // red line when the Account Owner can't own the new Deal.
@@ -62,7 +67,7 @@ function DealOwnerPicker({ preview, salesUserId, onChange, posted }: {
             minWidth={420}
             emptyLabel={loading
               ? 'Loading Sales…'
-              : accountOwnerInactive ? '— Select Sales —' : `Account Owner${preview.dealOwnerName ? `: ${preview.dealOwnerName}` : ''}`}
+              : accountOwnerInactive ? '— Select Sales —' : defaultLabel}
             searchPlaceholder="Type a Sales name or email…"
             ariaLabel="Search and select the Sales person"
             onChange={(value) => onChange(value)}
@@ -71,8 +76,11 @@ function DealOwnerPicker({ preview, salesUserId, onChange, posted }: {
       </div>
       {accountOwnerInactive && !salesUserId && (
         <div className="hint" style={{ color: 'var(--red, #c0392b)', marginTop: 4 }}>
-          Account Owner “{preview.dealOwnerName}” is inactive in Zoho — select a Sales.
+          {newDeal ? 'Account Owner' : 'Deal Owner'} “{preview.dealOwnerName}” is inactive in Zoho — select a Sales.
         </div>
+      )}
+      {!newDeal && salesUserId && (
+        <div className="hint" style={{ marginTop: 4 }}>Owner of the new Quote and Sales Orders — the Deal keeps its own Owner.</div>
       )}
       {error && <div className="hint" style={{ color: 'var(--red, #c0392b)', marginTop: 4 }}>{error}</div>}
     </div>
@@ -177,8 +185,9 @@ export default function ZohoSalesOrderEditor({
   sending: boolean;
   result: ZohoSalesOrderResult | null;
   onSend: () => void;
-  /** Opens the "View Payload" modal showing the exact JSON that will be POSTed to Zoho. */
-  onViewPayload: () => void;
+  /** Opens the "View Payload" modal showing the exact JSON that will be POSTed to Zoho.
+   *  Not given = the button is hidden (Admin only, 3 Dec 2026). */
+  onViewPayload?: () => void;
   posted: boolean;
   /** Lines grouped by SO Group + delivery date (deliveryDateGroups). Same rule as SAP: one Zoho Sales
    *  Order per group, all created from this document by one Send. */
@@ -357,7 +366,7 @@ export default function ZohoSalesOrderEditor({
         )}
 
         {/* New Deal: pick the Sales (Deal Owner) here; an existing Deal shows its own Owner. */}
-        {preview.flow?.newDeal && onOwnerChange
+        {onOwnerChange
           ? <DealOwnerPicker preview={preview} salesUserId={salesUserId} onChange={onOwnerChange} posted={posted} />
           : <DealOwnerPreview preview={preview} />}
         {multiDeal ? (
@@ -606,9 +615,11 @@ export default function ZohoSalesOrderEditor({
           </div>
           )}
           <div className="row" style={{ gap: 12, marginLeft: 'auto' }}>
-            <button className="btn" onClick={onViewPayload} disabled={preview.lines.length === 0}>
-              {'{}'} View payload
-            </button>
+            {onViewPayload && (
+              <button className="btn" onClick={onViewPayload} disabled={preview.lines.length === 0}>
+                {'{}'} View payload
+              </button>
+            )}
             <button
               className="btn success"
               onClick={onSend}
