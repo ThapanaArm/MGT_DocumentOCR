@@ -8,11 +8,7 @@ namespace MgtOcr.Api.Services;
 // queue worker. Mirrors DocumentsController.Upload's core: read the saved file, route AP->AP/II by
 // PO number, then create the document row. Password prompting stays in the sync endpoint; the batch
 // path rejects encrypted PDFs before enqueuing, so `password` is normally null here.
-<<<<<<< HEAD
 public class DocumentIngestService(OcrEngine ocr, DocumentRepository repo, JobLogRepository jobs, PageMemoryStore pageMemory, FileDuplicateStore duplicates, Db db, MgtOcr.Core.Config.AppConfig config, WhtVendorRules whtRules)
-=======
-public class DocumentIngestService(OcrEngine ocr, DocumentRepository repo, MgtOcr.Core.Config.AppConfig config)
->>>>>>> develop-mgt
 {
     public static string UploadEngineFor(string module, string? requested)
     {
@@ -24,11 +20,8 @@ public class DocumentIngestService(OcrEngine ocr, DocumentRepository repo, MgtOc
 
     public async Task<(int DocId, string Module, string? Note)> IngestAsync(
         string module, string storedPath, string fileName, int size, string engine,
-        string apDocCategory, string user, string? password = null, string? salesOrg = null,
-        DateTime? jobStartedAt = null)
+        string apDocCategory, string user, string? password = null, string? salesOrg = null)
     {
-        // Job Tasktime starts when the upload started (passed in by the caller); fall back to now.
-        var jobStart = jobStartedAt ?? DateTime.Now;
         var mod = module.ToUpperInvariant();
         var detect = mod == "AP";
         var uploadEngine = UploadEngineFor(mod, engine);
@@ -117,7 +110,6 @@ public class DocumentIngestService(OcrEngine ocr, DocumentRepository repo, MgtOc
                 : isInventoryPo ? "AP"
                 : pd.Header.GetStr("poRef").Trim().Length > 0 ? "AP" : "II";
         }
-<<<<<<< HEAD
         if (dup?.AnyDocId is int sameFile)
         {
             // Read again (the earlier copy was not checked yet, or was filed as another type) — say so.
@@ -192,17 +184,5 @@ public class DocumentIngestService(OcrEngine ocr, DocumentRepository repo, MgtOc
         var docId = await repo.CreateDocumentAsync(module, ext, fileName, storedPath, size, user, apDocCategory, durationMs, salesOrg);
         var note = dupWarning.Length > 0 ? $"{copiedNote} / {dupWarning}" : copiedNote;
         return (docId, module, note);
-=======
-        var ext = ExtConversion.ToExtDict(pd, ExtConversion.OcrPrefillsItemNote(mod, config, salesOrg));
-        // MGT Sales Order: name the document <PO>_<delivery yyMMdd>.pdf once it has been read
-        // (keeps the uploaded name when the PO number or delivery date could not be read).
-        var docFileName = mod == "SO" && MgtOcr.Core.Auth.DeploymentCompany.IsMgt
-            ? SalesOrderFileName.Build(pd.Header.GetStr("poNo"), pd.Header.GetStr("deliveryDate"),
-                pd.Lines.Select(l => (string?)l.DueDate), fileName) ?? fileName
-            : fileName;
-        var docId = await repo.CreateDocumentAsync(mod, ext, docFileName, storedPath, size, user, apDocCategory, durationMs, salesOrg,
-            jobStartedAt: jobStart);
-        return (docId, mod, pd.Note);
->>>>>>> develop-mgt
     }
 }

@@ -10,7 +10,7 @@ namespace MgtOcr.Zoho;
 /// caller reuses from the matched Deal Item (there is no separate Zoho Material search feature,
 /// so MaterialId -- required for the Product_Name lookup -- can only come from a matched Deal Item).
 /// StatusNote is the odd one out: it's the document's own per-line "Item Note 1"
-/// (line.extra.itemNote1 -- entered by the user in DetailTable), the exact same
+/// (line.extra.itemNote1 -- OCR-prefilled from the PO, editable in DetailTable), the exact same
 /// source SAP's Item Note 1 feature sends as item long text (to_Item -> to_Text) -- confirmed by
 /// Megachem that Zoho's Status_Note column on this subform is the right place for it, reversing
 /// this class's earlier assumption that Status_Note had no clear document-side source.
@@ -28,9 +28,7 @@ public record ZohoSalesOrderLine(
     string? Unit,
     decimal? ConversionRatio,
     string? SubUnit,
-    string? StatusNote = null,
-    // From Zoho's Last Prices module (customer + material) -- written to the item's Last_Price column.
-    decimal? LastPrice = null);
+    string? StatusNote = null);
 
 /// <summary>
 /// Zoho CRM "Sales Orders" module — write-only client used by the OCR→Zoho Sales Order creation
@@ -93,52 +91,6 @@ public class ZohoSalesOrderClient(ZohoClient zoho)
     private string? _orderedItemsField;
     private (string? DataType, string? LookupModule)? _shipToNameMeta;
 
-    // Sales Orders field metadata (settings/fields) is large and Zoho can be slow to return it --
-    // a Preview once hit the 120 s HttpClient timeout here. Every caller (Ordered Items subform,
-    // Ship_to_Name shape, Payment Terms / Currency picklists) reads the same list, so it is fetched
-    // once and kept for FieldsTtl (this client is a singleton). Kept as JSON text and parsed per
-    // call so concurrent requests never share one mutable JsonNode tree. Concurrent callers share
-    // one in-flight fetch; a caller's CancellationToken only stops ITS wait, the fetch itself
-    // carries on and fills the cache for the next request. A failed refresh falls back to the
-    // last good copy when there is one.
-    private static readonly TimeSpan FieldsTtl = TimeSpan.FromMinutes(30);
-    private readonly object _fieldsGate = new();
-    private Task<string>? _fieldsFetch;
-    private string? _fieldsJson;
-    private DateTime _fieldsAtUtc;
-
-    private async Task<JsonArray> GetSalesOrderFieldsAsync(CancellationToken ct = default)
-    {
-        static JsonArray Parse(string json) => JsonNode.Parse(json) as JsonArray ?? new JsonArray();
-        var cachedJson = _fieldsJson;
-        if (cachedJson is not null && DateTime.UtcNow - _fieldsAtUtc < FieldsTtl) return Parse(cachedJson);
-
-        Task<string> fetch;
-        lock (_fieldsGate)
-        {
-            if (_fieldsFetch is null || _fieldsFetch.IsCompleted) _fieldsFetch = FetchSalesOrderFieldsAsync();
-            fetch = _fieldsFetch;
-        }
-        try
-        {
-            return Parse(await fetch.WaitAsync(ct));
-        }
-        catch when (cachedJson is not null)
-        {
-            return Parse(cachedJson); // stale but still the real field list
-        }
-    }
-
-    private async Task<string> FetchSalesOrderFieldsAsync()
-    {
-        var module = await ResolveModuleAsync();
-        var fields = await zoho.GetFieldsAsync(module);
-        var json = fields.ToJsonString();
-        _fieldsJson = json;
-        _fieldsAtUtc = DateTime.UtcNow;
-        return json;
-    }
-
     private async Task<string> ResolveModuleAsync()
     {
         if (_module is not null) return _module;
@@ -163,45 +115,11 @@ public class ZohoSalesOrderClient(ZohoClient zoho)
     /// to learn its Owner (the responsible sales person) and Account for the SharePoint folder.</summary>
     public async Task<JsonObject?> GetByIdAsync(string id) => await zoho.GetByIdAsync(await ResolveModuleAsync(), id);
 
-    /// <summary>
-    /// Duplicate guard before RE-sending a Sales Order group whose previous attempt failed (12 Oct
-    /// 2026): a timeout can come back after Zoho has in fact created the record. Finds the record on
-    /// this Deal with this Customer_Ref and Subject (the Subject carries "Doc#{id}" and the group
-    /// suffix), on this delivery date, created since <paramref name="sinceUtc"/> and not already
-    /// recorded on the document (<paramref name="exclude"/>, Sales Order Nos.). Returns its id and
-    /// Sales Order No. (Quote_No) when exactly one matches; null otherwise or when the lookup fails --
-    /// the caller then sends normally.
-    /// </summary>
-    public async Task<(string Id, string? SoNo)?> FindExistingAsync(string dealId, string customerRef, string subject,
-        string? deliveryDate, DateTime sinceUtc, IReadOnlyCollection<string> exclude)
-    {
-        try
-        {
-            var module = await ResolveModuleAsync();
-            static string Q(string s) => s.Replace("\\", "\\\\").Replace("'", "\\'");
-            var since = sinceUtc.ToString("yyyy-MM-dd'T'HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + "+00:00";
-            var where = $"((Deal_Name = '{Q(dealId)}' and Customer_Ref = '{Q(customerRef)}') and Created_Time >= '{since}')";
-            var rows = await zoho.QueryCoqlAsync(module, "id, Quote_No, Subject, Delivery_Date", where, "Created_Time desc");
-            var hits = rows.Where(r =>
-                    string.Equals((Str(r, "Subject") ?? "").Trim(), subject.Trim(), StringComparison.OrdinalIgnoreCase)
-                    && (string.IsNullOrWhiteSpace(deliveryDate) || (Str(r, "Delivery_Date") ?? "") == deliveryDate.Trim())
-                    && !exclude.Contains(Str(r, "Quote_No") ?? "")
-                    && !exclude.Contains(Str(r, "id") ?? ""))
-                .ToList();
-            if (hits.Count != 1) return null;
-            var id = Str(hits[0], "id");
-            return string.IsNullOrEmpty(id) ? null : (id, Str(hits[0], "Quote_No"));
-        }
-        catch
-        {
-            return null; // best effort: never blocks a send
-        }
-    }
-
     private async Task<string> ResolveOrderedItemsFieldAsync()
     {
         if (_orderedItemsField is not null) return _orderedItemsField;
-        var fields = await GetSalesOrderFieldsAsync();
+        var module = await ResolveModuleAsync();
+        var fields = await zoho.GetFieldsAsync(module);
 
         // Prefer the subform field explicitly labelled "Ordered Items" (the manual's own name for
         // this subform); fall back to whichever subform field is on the module at all, since a
@@ -241,7 +159,8 @@ public class ZohoSalesOrderClient(ZohoClient zoho)
     private async Task<(string? DataType, string? LookupModule)> ResolveShipToNameFieldAsync()
     {
         if (_shipToNameMeta is { } cached) return cached;
-        var fields = await GetSalesOrderFieldsAsync();
+        var module = await ResolveModuleAsync();
+        var fields = await zoho.GetFieldsAsync(module);
         foreach (var node in fields)
         {
             if (node is not JsonObject f) continue;
@@ -263,9 +182,10 @@ public class ZohoSalesOrderClient(ZohoClient zoho)
     /// Zoho expects back on write -- falling back to display_value only if actual_value is absent.
     /// Empty list if the field isn't found or isn't a picklist.
     /// </summary>
-    public async Task<List<string>> GetPicklistOptionsAsync(string fieldApiName, CancellationToken ct = default)
+    public async Task<List<string>> GetPicklistOptionsAsync(string fieldApiName)
     {
-        var fields = await GetSalesOrderFieldsAsync(ct);
+        var module = await ResolveModuleAsync();
+        var fields = await zoho.GetFieldsAsync(module);
         foreach (var node in fields)
         {
             if (node is not JsonObject f) continue;
@@ -303,16 +223,13 @@ public class ZohoSalesOrderClient(ZohoClient zoho)
         string? incoterms,
         ZohoShipToInfo? shipTo,
         List<ZohoSalesOrderLine> items,
-        string? remarks = null,
-        string? quoteId = null,
-        string? quoteNo = null,
-        string? ownerId = null)
+        string? remarks = null)
     {
         var module = await ResolveModuleAsync();
         var record = await BuildRecordAsync(
             dealId, accountId, subject, accountCode, taxId, customerRef, deliveryDate,
-            paymentTerms, paymentCurrency, incoterms, shipTo, items, remarks, quoteId, quoteNo, ownerId);
-        return await zoho.InsertAsync(module, record, triggers: InsertTriggers);
+            paymentTerms, paymentCurrency, incoterms, shipTo, items, remarks);
+        return await zoho.InsertAsync(module, record);
     }
 
     /// <summary>
@@ -320,14 +237,6 @@ public class ZohoSalesOrderClient(ZohoClient zoho)
     /// without sending it -- used by the "View Payload" preview so a person can see precisely what
     /// will be created in Zoho CRM before pressing Send, exactly as the SAP side's View Payload does.
     /// </summary>
-    /// <summary>Status of a Sales Order created from OCR (API name "Status").</summary>
-    public const string NewSalesOrderStatus = "Open";
-
-    /// <summary>"trigger" sent with every Sales Order / Quote insert (12 Nov 2026): Zoho enters the record
-    /// into its Blueprint so the transition buttons (e.g. "Request for Approval Above 1M") show; workflow
-    /// rules and approval processes still don't run. Shown in View Payload too.</summary>
-    public static readonly string[] InsertTriggers = ["blueprint"];
-
     public async Task<JsonObject> BuildRecordAsync(
         string dealId,
         string accountId,
@@ -341,12 +250,7 @@ public class ZohoSalesOrderClient(ZohoClient zoho)
         string? incoterms,
         ZohoShipToInfo? shipTo,
         List<ZohoSalesOrderLine> items,
-        string? remarks = null,
-        string? quoteId = null,
-        string? quoteNo = null,
-        // Zoho user id of the Deal Owner (12 Nov 2026): the Sales Order belongs to the same Sales as
-        // its Deal. Null = not set (Zoho makes the API user the owner, as before).
-        string? ownerId = null)
+        string? remarks = null)
     {
         var itemsField = await ResolveOrderedItemsFieldAsync();
 
@@ -355,15 +259,7 @@ public class ZohoSalesOrderClient(ZohoClient zoho)
             ["Subject"] = subject,
             ["Deal_Name"] = new JsonObject { ["id"] = dealId },
             ["Account_Name"] = new JsonObject { ["id"] = accountId },
-            // Every Sales Order sent from OCR starts at Status "Open" (Megachem, 11 Nov 2026). Zoho
-            // picklist: In Process / Open / Completed / Update / Cancelled.
-            ["Status"] = NewSalesOrderStatus,
         };
-        // The Quote this Sales Order was made from (27 Oct 2026, Deal -> Quote -> Sales Order):
-        // Quote_Name (Lookup to Quotes) + Quote_No1 (Single Line, the Quote No. as text) -- manual
-        // AO-CRM-UM-2026-003 section 5.9.6, page 296.
-        if (!string.IsNullOrWhiteSpace(quoteId)) record["Quote_Name"] = new JsonObject { ["id"] = quoteId };
-        if (!string.IsNullOrWhiteSpace(quoteNo)) record["Quote_No1"] = quoteNo.Length > 255 ? quoteNo[..255] : quoteNo;
         if (!string.IsNullOrWhiteSpace(accountCode)) record["Account_Code"] = accountCode;
         if (!string.IsNullOrWhiteSpace(taxId)) record["Tax_ID"] = taxId;
         if (!string.IsNullOrWhiteSpace(customerRef)) record["Customer_Ref"] = customerRef;
@@ -371,8 +267,9 @@ public class ZohoSalesOrderClient(ZohoClient zoho)
         if (!string.IsNullOrWhiteSpace(paymentTerms)) record["Payment_Terms"] = paymentTerms;
         if (!string.IsNullOrWhiteSpace(paymentCurrency)) record["Payment_Currency"] = paymentCurrency;
         if (!string.IsNullOrWhiteSpace(incoterms)) record["Incoterms"] = incoterms;
-        // The document's Remark maps to the Sales Order header Description (not line Description).
-        if (!string.IsNullOrWhiteSpace(remarks)) record["Description"] = remarks.Length > 32000 ? remarks[..32000] : remarks;
+        // "Remarks" (Multi Line, 32000 chars) in the Sales Order's Terms and Conditions block --
+        // field confirmed in Megachem's Zoho CRM manual AO-CRM-UM-2026-003, pages 302-303.
+        if (!string.IsNullOrWhiteSpace(remarks)) record["Remarks"] = remarks.Length > 32000 ? remarks[..32000] : remarks;
 
         // CORRECTED 2026-09-22 against Megachem's own Zoho CRM user manual (AO-CRM-UM-2026-003,
         // section 5.9.6 "ใบสั่งขาย" (Sales Order), pages 300-303, "Select Address"/"Address
@@ -470,8 +367,7 @@ public class ZohoSalesOrderClient(ZohoClient zoho)
                 ["Product_Name"] = new JsonObject { ["id"] = it.MaterialId },
                 ["Quantity"] = it.Quantity,
             };
-            // No line Description (Megachem, 29 Oct 2026): the Material itself (Product_Name lookup +
-            // Material_Code) identifies the item in Zoho; the document's own wording is not sent.
+            if (!string.IsNullOrWhiteSpace(it.Description)) row["Description"] = it.Description;
             if (!string.IsNullOrWhiteSpace(it.StatusNote)) row["Status_Note"] = it.StatusNote;
             if (!string.IsNullOrWhiteSpace(it.MaterialCode)) row["Material_Code"] = it.MaterialCode;
             if (!string.IsNullOrWhiteSpace(it.MaterialGroup)) row["Material_Group"] = it.MaterialGroup;
@@ -479,14 +375,12 @@ public class ZohoSalesOrderClient(ZohoClient zoho)
             if (!string.IsNullOrWhiteSpace(it.Stock)) row["Stock"] = it.Stock;
             if (!string.IsNullOrWhiteSpace(it.LeadTimeDays)) row["L_T_Days"] = it.LeadTimeDays;
             if (it.UnitPrice is decimal up) row["Unit_Price"] = up;
-            if (it.LastPrice is decimal lp) row["Last_Price"] = lp;
             if (!string.IsNullOrWhiteSpace(it.Unit)) row["Unit1"] = it.Unit;
             if (it.ConversionRatio is decimal cr) row["Conversion_Ratio"] = cr;
             if (!string.IsNullOrWhiteSpace(it.SubUnit)) row["Sub_Unit"] = it.SubUnit;
             rows.Add(row);
         }
         record[itemsField] = rows;
-        if (!string.IsNullOrWhiteSpace(ownerId)) record["Owner"] = new JsonObject { ["id"] = ownerId.Trim() };
         return record;
     }
 

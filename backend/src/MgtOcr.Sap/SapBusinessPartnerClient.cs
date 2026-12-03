@@ -310,17 +310,9 @@ public class SapBusinessPartnerClient(AppConfig config, HttpClient httpClient)
         if (string.IsNullOrWhiteSpace(baseUrl)) return []; // simulation mode
         var clean = (code ?? "").Trim();
         if (clean.Length == 0) return [];
-        // The BusinessPartner key is Edm.String maxlength=10 (letters/digits only). The live search
-        // box sends its term as BOTH code and name, so a typed customer name ("VEGA NATURAL CO.,
-        // LTD.") lands here too — SAP rejects it with 400 "violates facet information
-        // 'maxlength=10'", which threw and killed the whole search before the name fallback ran.
-        // Anything that can't be a BP code just isn't one: return empty so the caller falls
-        // through to FindByNameAsync.
-        if (!LooksLikeBusinessPartnerCode(clean)) return [];
         return await EnrichAsync(await FetchByIdsAsync(new List<string> { clean }, top, authorizationGroup));
     }
 
-<<<<<<< HEAD
     /// <summary>Vendor lookups: flag each result with whether it is extended to <paramref name="companyCode"/>
     /// (one A_SupplierCompany round trip for the whole list), and put the extended ones first.
     /// Vendors are NOT scoped by AuthorizationGroup the way customers are -- that field is maintained
@@ -361,10 +353,6 @@ public class SapBusinessPartnerClient(AppConfig config, HttpClient httpClient)
             .OrderByDescending(r => r.InCompanyCode == true)
             .ToList();
     }
-=======
-    private static bool LooksLikeBusinessPartnerCode(string value) =>
-        value.Length <= 10 && value.All(char.IsAsciiLetterOrDigit);
->>>>>>> develop-mgt
 
     // Scope results to the signed-in company's AuthorizationGroup so one company can't read another's
     // customers (see SapBusinessPartnerController). BUT also let through records with NO auth group at

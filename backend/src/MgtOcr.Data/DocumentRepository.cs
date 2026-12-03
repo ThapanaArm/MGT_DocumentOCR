@@ -170,24 +170,15 @@ public partial class DocumentRepository(Db db)
 
     // ext: {header, lines, provider, confidence, confidenceNote, tokensIn, tokensOut, cost, costIn,
     // costOut, costCurrency, rawText} — the same shape app/ocr_engine.py's extract() returns.
-<<<<<<< HEAD
     /// <summary>ocr.Document.OcrConfidenceNote is nvarchar(500). The notes are joined from several
     /// steps (page memory, WHT rules, customs fees …) and ran past it: SQL refused the whole upload
     /// with "String or binary data would be truncated" (2026-11-18). Cut to fit; the start says the most.</summary>
     public static string? NoteFits(string? note) =>
         string.IsNullOrEmpty(note) || note.Length <= 500 ? note : note[..499] + "…";
-=======
-    /// <summary>SET fragment for the UPDATE that makes a document POSTED (13 Nov 2026): JobTaskTimeMs =
-    /// milliseconds from JobStartedAt to now, stored as a plain int like OcrDurationMs. NULL without a
-    /// JobStartedAt, or past int (about 24.8 days). DATEDIFF_BIG so a long wait can never fail the post.</summary>
-    public const string JobTaskTimeMsSet =
-        "JobTaskTimeMs=CASE WHEN JobStartedAt IS NOT NULL AND DATEDIFF_BIG(millisecond, JobStartedAt, SYSDATETIME()) BETWEEN 0 AND 2147483647 " +
-        "THEN CAST(DATEDIFF_BIG(millisecond, JobStartedAt, SYSDATETIME()) AS int) END";
->>>>>>> develop-mgt
 
     public async Task<int> CreateDocumentAsync(string module, Dictionary<string, object?> ext, string fileName,
         string stored, int size, string user, string apDocCategory, int? durationMs = null,
-        string? salesOrg = null, DateTime? jobStartedAt = null)
+        string? salesOrg = null)
     {
         var header = (Dictionary<string, object?>)ext["header"]!;
         var filled = await ApplyVendorMemoryAsync(module, header);
@@ -204,31 +195,16 @@ public partial class DocumentRepository(Db db)
         var rawText = ext.GetStr("rawText");
         if (rawText.Length > 20000) rawText = rawText[..20000];
 
-        // Job Number / Job Tasktime (sql/34_job_tasktime.sql): a document created from an upload gets a
-        // readable job number (JOB + upload date yyMMdd + running number) and the time its upload
-        // started; JobTaskTimeMs (milliseconds to a successful SAP/Zoho post) is written when it becomes POSTED (JobTaskTimeMsSet).
         var docId = await db.InsertReturningIdAsync($"""
-            DECLARE @jobSeq bigint = NULL, @jobNumber nvarchar(20) = NULL;
-            IF @jobStartedAt IS NOT NULL
-            BEGIN
-                SET @jobSeq = NEXT VALUE FOR ocr.JobNumberSeq;
-                SET @jobNumber = CONCAT('JOB', FORMAT(@jobStartedAt, 'yyMMdd'), '-', FORMAT(@jobSeq, '00000'));
-            END
             INSERT {docT}(Module,FileName,StoredPath,FileSize,OcrProvider,OcrConfidence,OcrConfidenceNote,
                   OcrTokensIn,OcrTokensOut,OcrCost,OcrInputCost,OcrOutputCost,OcrCostCurrency,OcrDurationMs,
                   OcrPageCount,ApDocCategory,Status,
                   DocNo,DocDate,PostingDate,PartnerName,PartnerTaxId,Currency,SubTotal,VatRate,VatAmount,
-                  WhtAmount,TotalAmount,HeaderJson,RawText,CreatedBy,SalesOrg,JobNumber,JobStartedAt)
+                  WhtAmount,TotalAmount,HeaderJson,RawText,CreatedBy,SalesOrg)
             VALUES(@module,@fileName,@stored,@size,@provider,@confidence,@confidenceNote,
                   @tokensIn,@tokensOut,@cost,@costIn,@costOut,@costCurrency,@durationMs,
-<<<<<<< HEAD
                   @pages,@apDocCategory,'NEW', @docNo,@docDate,@postingDate,@partnerName,@partnerTaxId,@currency,
                   @subTotal,@vatRate,@vatAmount,@whtAmount,@totalAmount,@headerJson,@rawText,@user,@salesOrg);
-=======
-                  @apDocCategory,'NEW', @docNo,@docDate,@postingDate,@partnerName,@partnerTaxId,@currency,
-                  @subTotal,@vatRate,@vatAmount,@whtAmount,@totalAmount,@headerJson,@rawText,@user,@salesOrg,
-                  @jobNumber,@jobStartedAt);
->>>>>>> develop-mgt
             SELECT SCOPE_IDENTITY();
             """, new
         {
@@ -247,7 +223,6 @@ public partial class DocumentRepository(Db db)
             // Which company may see this document. Taken from the person importing it, never from
             // the request: a document's company decides who can open it at all.
             salesOrg = string.IsNullOrWhiteSpace(salesOrg) ? null : salesOrg.Trim(),
-            jobStartedAt,
         });
 
         await SaveLinesAsync(module, docId, (List<Dictionary<string, object?>>)ext["lines"]!);
@@ -349,8 +324,7 @@ public partial class DocumentRepository(Db db)
                 docId, itemNo = (i + 1) * 10, extCode = l.Get("extCode"), desc = l.Get("desc"),
                 qty = Num(l.Get("qty")), uom = l.Get("uom"), price = Num(l.Get("price")), amount = Num(l.Get("amount")),
                 materialCode = string.IsNullOrEmpty(l.GetStr("materialCode")) ? null : l.GetStr("materialCode"),
-                mapStatus = l.Get("mapStatus"),
-                mapMethod = l.GetStr("mapMethod") is { Length: > 100 } longMethod ? longMethod[..100] : l.Get("mapMethod"),
+                mapStatus = l.Get("mapStatus"), mapMethod = l.Get("mapMethod"),
                 sapQty = l.Get("sapQty"), sapUom = l.Get("sapUom"), uomFactor = l.Get("uomFactor"),
                 extraJson = extra is { Count: > 0 } ? JsonSerializer.Serialize(extra, PyJson.Options) : null,
             }, tx);
@@ -385,7 +359,7 @@ public partial class DocumentRepository(Db db)
             """, new { docId, module, extDocNo, endpoint, payloadJson, success = success ? 1 : 0, message, user,
                        salesOrg = string.IsNullOrWhiteSpace(salesOrg) ? null : salesOrg.Trim() }, tx);
         if (success)
-            await conn.ExecuteAsync($"UPDATE {docT} SET Status='POSTED', SapDocNo=@extDocNo, CompanyCode=@companyCode, PostedAt=SYSDATETIME(), {JobTaskTimeMsSet}, PostedBy=@user, UpdatedAt=SYSDATETIME() WHERE DocId=@docId",
+            await conn.ExecuteAsync($"UPDATE {docT} SET Status='POSTED', SapDocNo=@extDocNo, CompanyCode=@companyCode, PostedAt=SYSDATETIME(), PostedBy=@user, UpdatedAt=SYSDATETIME() WHERE DocId=@docId",
                 new { extDocNo, companyCode, user, docId }, tx);
         await tx.CommitAsync();
     }

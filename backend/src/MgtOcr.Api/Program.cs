@@ -143,7 +143,6 @@ var appConfig = new AppConfig
     SapSalesOrderWriteBaseUrl = Get($"Sap:SalesOrder:BaseUrl_{Cap(sapWriteEnv)}", Get("Sap:SalesOrder:BaseUrl")),
     SapSalesOrderAuthHeader = Get("Sap:SalesOrder:AuthHeader"),
     SapSalesOrderPriceConditionType = Get("Sap:SalesOrder:PriceConditionType", "ZPR0"),
-    SapSalesOrderFreightConditionType = Get("Sap:SalesOrder:FreightConditionType", "ZFHD"),
     SapSalesOrderItemNoteTextId = Get("Sap:SalesOrder:ItemNoteTextId", "ZI01"),
     SapSalesOrderItemNoteLanguages = Get("Sap:SalesOrder:ItemNoteLanguages", "TH,EN"),
     SapProductBaseUrl = Get($"Sap:Product:BaseUrl_{Cap(sapBpEnv)}", Get("Sap:Product:BaseUrl")),
@@ -185,7 +184,6 @@ var appConfig = new AppConfig
     ],
     ZohoAccountsUrl = Get($"ZohoConfig:{zohoEnv}:AccountsUrl", "https://accounts.zoho.com"),
     ZohoApiDomain = Get($"ZohoConfig:{zohoEnv}:ApiDomain", "https://www.zohoapis.com"),
-    ZohoWebUrl = Get($"ZohoConfig:{zohoEnv}:WebUrl"),
     ZohoClientId = Get($"ZohoConfig:{zohoEnv}:ClientId"),
     ZohoClientSecret = cfg[$"ZohoConfig:{zohoEnv}:ClientSecret"] ?? "", // not trimmed — a secret may (rarely) matter byte-for-byte
     ZohoRefreshToken = Get($"ZohoConfig:{zohoEnv}:RefreshToken"),
@@ -280,9 +278,6 @@ builder.Services.AddSingleton<MgtOcr.Zoho.ZohoClient>();
 builder.Services.AddSingleton<MgtOcr.Zoho.ZohoAccountClient>();
 builder.Services.AddSingleton<MgtOcr.Zoho.ZohoDealClient>();
 builder.Services.AddSingleton<MgtOcr.Zoho.ZohoSalesOrderClient>();
-builder.Services.AddSingleton<MgtOcr.Zoho.ZohoQuoteClient>();
-builder.Services.AddSingleton<MgtOcr.Zoho.ZohoMaterialClient>();
-builder.Services.AddSingleton<MgtOcr.Zoho.ZohoLastPriceClient>();
 
 builder.Services.AddMgtOcrAuth(appConfig, builder.Environment, startupLog);
 

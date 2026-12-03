@@ -150,98 +150,11 @@ export interface ZohoDeal {
   deliveryDate?: string | null;
   closingDate?: string | null;
   items: ZohoDealItem[];
-  /** "Forecast Status" picklist (Yes / No / blank). Megachem rule: Yes = WCD Deal. */
-  forecastStatus?: string | null;
-  /** forecastStatus === "Yes" (computed by the backend). */
-  isWcd?: boolean;
-  /** Created_Time of the Deal (newest wins among several Deals matching the PO's products). */
-  createdTime?: string | null;
 }
-
-/** Deal id meaning "this document has no Deal": not WCD, so the send opens a new Deal in Zoho
- *  (Forecast Status No, Stage "Sales Order Created"), then a Quote, then the Sales Order.
- *  Same value as ZohoSalesOrderController.NewDealId. */
-export const NEW_DEAL_ID = '__new__';
-
-/* Zoho Materials by code, name or description (GET /api/zoho/materials/search) -- for a line when the document has
-   no Deal or a non-WCD Deal. */
-export interface ZohoMaterialHit {
-  id: string; name?: string | null; code?: string | null; materialGroup?: string | null;
-  description?: string | null;
-  /** Selling unit, how many sub-units make one, and the sub-unit (e.g. DR, 160, KG). */
-  unit?: string | null; conversionRatio?: number | null; subUnit?: string | null;
-}
-/* Zoho Material Name per Material Code (Unit Conversion master dropdown, MGT). Codes not in Zoho are
-   left out. Backend: POST /api/zoho/materials/names (COQL, 50 codes per query, cached). */
-export const getZohoMaterialNames = (codes: string[]) =>
-  api.post<{ names: Record<string, string> }>('/api/zoho/materials/names', { codes });
-
-export const searchZohoMaterials = (query: string, top = 30) =>
-  api.get<{ count: number; materials: ZohoMaterialHit[] }>(
-    '/api/zoho/materials/search?q=' + encodeURIComponent(query) + '&top=' + top,
-  );
-
-/* Every filled field of one Deal (Zoho's own labels) + its Deal Items table -- the Deal detail popup.
-   Backend: GET /api/zoho/deals/{id}/detail (ZohoDealClient.GetDetailAsync). */
-export interface ZohoDealDetail {
-  id: string;
-  dealName: string;
-  /** api = Zoho api_name, used to group and format the popup. */
-  fields: { label: string; value: string; api?: string | null }[];
-  items?: { columns: string[]; rows: string[][]; apis?: string[] | null } | null;
-}
-export const getZohoDealDetail = (dealId: string) =>
-  api.get<ZohoDealDetail>('/api/zoho/deals/' + encodeURIComponent(dealId) + '/detail');
-
-/* This customer's last price per Material Code (Zoho Last Prices module) -- GET /api/zoho/last-prices. */
-export interface ZohoLastPrice { materialCode: string; price: number; updateDate?: string | null; salesOrderName?: string | null }
-export const getZohoLastPrices = (accountCode: string, materialCodes: string[]) =>
-  api.get<{ prices: ZohoLastPrice[] }>(
-    '/api/zoho/last-prices?account=' + encodeURIComponent(accountCode) + '&codes=' + encodeURIComponent(materialCodes.join(',')),
-  );
-
-/* One Quote by its Quote No. (GET /api/zoho/quotes/by-no/{no}) with its Deal's id -- a customer PO
-   may quote Megachem's own Quote No., which tells which Deal the PO belongs to. */
-export const getZohoQuoteByNo = (quoteNo: string) =>
-  api.get<{ id: string; quoteNo?: string | null; stage?: string | null; dealId?: string | null }>(
-    '/api/zoho/quotes/by-no/' + encodeURIComponent(quoteNo),
-  );
-
-/** Megachem Quote numbers on a document: header.quoteRef plus any "1QT0000266"-shaped text in the
- *  header or lines (same rule as the backend's ZohoQuoteClient.QuoteRefsIn). */
-export function docQuoteRefs(header: Record<string, unknown>, lines: { desc?: unknown; extCode?: unknown; extra?: unknown }[]) {
-  const texts: string[] = [];
-  Object.entries(header).forEach(([k, v]) => { if (k !== 'quoteRef' && typeof v === 'string') texts.push(v); });
-  lines.forEach((l) => {
-    texts.push(String(l.desc ?? ''), String(l.extCode ?? ''));
-    const note = (l.extra as Record<string, unknown> | undefined)?.itemNote1;
-    if (typeof note === 'string') texts.push(note);
-  });
-  const ref = String(header.quoteRef ?? '').trim();
-  const found = [ref, ...texts].flatMap((t) => t.match(/\b\d?QT\d{6,8}\b/gi) || []).map((x) => x.toUpperCase());
-  if (!found.length && ref) found.push(ref.toUpperCase());
-  return [...new Set(found)];
-}
-
-/* Where a Deal opens in the Zoho CRM web screens: dealBase + the Deal's record id
-   (GET /api/zoho/web-links). Read once per page load. */
-let zohoWebLinks: Promise<{ dealBase: string }> | null = null;
-export const getZohoWebLinks = () => {
-  zohoWebLinks ??= api.get<{ dealBase: string }>('/api/zoho/web-links').catch((e) => {
-    zohoWebLinks = null;
-    throw e;
-  });
-  return zohoWebLinks;
-};
 
 // Looks up open Deals by the Deal's own Account_Code field (same customer code stored locally
 // as CustomerCode) rather than a Zoho Account record id -- see ZohoDealClient.
 // FindOpenDealsByAccountCodeAsync for why: this needs no Zoho account link to exist at all.
-/* One Deal by its Zoho record id, with its Deal Items -- GET /api/zoho/deals/{id}. Used for the Deal
-   of a Quote No. the PO refers to, which the by-account-code list may leave out (its Stage). */
-export const getZohoDealById = (dealId: string) =>
-  api.get<ZohoDeal>('/api/zoho/deals/' + encodeURIComponent(dealId));
-
 export const getZohoDealsByAccountCode = (accountCode: string) =>
   api.get<{ count: number; deals: ZohoDeal[] }>(
     '/api/zoho/deals/by-account-code/' + encodeURIComponent(accountCode),
@@ -282,33 +195,9 @@ export interface ZohoSalesOrderPreviewLine {
    *  1 order unit = conversionRatio subUnit. Null when no conversion applies. */
   conversionRatio?: number | null;
   subUnit?: string | null;
-  /** This customer's last price for the Material (Zoho Last Prices module), per Unit -- reference only. */
-  lastPrice?: number | null;
-  lastPriceDate?: string | null;
-  /** The Sales Order that last price came from. */
-  lastPriceSo?: string | null;
 }
-
-/** A Sales person from MGT_Datawarehouse.dbo.Ms_User (Sales Organization 1000): English name + Email.
- *  On Send the backend finds the Zoho user by Email, then by this name, for the new Deal's Owner. */
-export interface SalesUser {
-  userId: string;
-  name: string;
-  email?: string | null;
-  department?: string | null;
-}
-
-/** GET /api/zoho/sales -- the MGT Sales list (Ms_User, Sales Organization 1000), sorted by name. */
-export const getMgtSales = () => api.get<{ count: number; sales: SalesUser[] }>('/api/zoho/sales');
 
 export interface ZohoSalesOrderPreview {
-  dealOwnerName?: string | null;
-  dealOwnerError?: string | null;
-  /** Zoho user id of the Deal Owner (new Deal: the customer's Account Owner). */
-  dealOwnerId?: string | null;
-  /** New Deal only: false = the Account Owner is not an active Zoho user (Zoho would reject it),
-   *  null = not checked (existing Deal, or the user list could not be read). */
-  dealOwnerActive?: boolean | null;
   dealName: string;
   accountCode?: string | null;
   subject: string;
@@ -322,28 +211,8 @@ export interface ZohoSalesOrderPreview {
   remarks?: string | null;
   paymentTermsOptions: string[];
   paymentCurrencyOptions: string[];
-  /** Why the Last Price column is empty, when Zoho's Last Prices module could not be read. */
-  lastPriceError?: string | null;
   lines: ZohoSalesOrderPreviewLine[];
   skipped: ZohoSalesOrderSkippedLine[];
-  /** Zoho chain Deal -> Quote -> Sales Order: what the send will do before the Sales Order. */
-  flow?: ZohoSalesOrderFlow;
-}
-
-export interface ZohoSalesOrderFlow {
-  /** The Deal's Forecast Status is "Yes". */
-  wcd: boolean;
-  forecastStatus?: string | null;
-  /** No Deal yet: the send opens one. */
-  newDeal: boolean;
-  dealStage?: string | null;
-  /** "use" an existing Quote of the Deal, "create" a new one, or "unknown" (Zoho read failed). */
-  quoteAction: 'use' | 'create' | 'unknown';
-  quoteNo?: string | null;
-  quoteStage?: string | null;
-  quoteReason: string;
-  /** Megachem Quote numbers the PO refers to (OCR'd quoteRef + "1QT…" text on the document). */
-  quoteRefs?: string[];
 }
 
 export const getZohoSalesOrderPreview = (docId: number, dealId: string) =>
@@ -376,10 +245,6 @@ export interface ZohoSalesOrderEdits {
   /** Delivery address explicitly selected on the Ship-to mapping card. */
   shipTo?: ZohoShipToInfo;
   lines?: ZohoSalesOrderLineEdit[];
-  /** The person confirmed sending on a Deal whose Account isn't this document's customer. */
-  acceptOtherAccount?: boolean;
-  /** New Deal only: Ms_User.UserID of the Sales person picked as Deal Owner (blank = Account Owner). */
-  salesUserId?: string;
 }
 
 export interface ZohoSalesOrderResult {
@@ -387,8 +252,6 @@ export interface ZohoSalesOrderResult {
   zohoId?: string | null;
   message?: string | null;
   dealName: string;
-  /** Quote No. the Sales Orders were linked to. */
-  quoteNo?: string | null;
   linesSent: number;
   skipped: ZohoSalesOrderSkippedLine[];
   /** The updated document after the send (status flips to POSTED on success), so the page can

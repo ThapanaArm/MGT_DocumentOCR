@@ -1,6 +1,5 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { num } from '../../utils/format';
-import { formatDate } from '../common/DateInput';
 import type { DocHeader, DocModel, MapEntry, MapField, MapResult } from '../../api/documents';
 import type { MastersData } from '../../api/masters';
 import {
@@ -10,8 +9,6 @@ import {
   type SapPartnerFunctionLink,
   searchSapMaterials,
   getSapLastPrice,
-  getSapCustomerMaterials,
-  type SapCustomerMaterial,
   getSapCustomerPaymentTerms,
   getSapCustomerSalesAreas,
   type SapMaterial,
@@ -30,18 +27,7 @@ import {
   getZohoAccountFullByCode,
   getZohoAccountSoldTo,
   getZohoDealsByAccountCode,
-  getZohoDealById,
   searchZohoDeals,
-  NEW_DEAL_ID,
-  getZohoWebLinks,
-  getZohoQuoteByNo,
-  searchZohoMaterials,
-  getZohoLastPrices,
-  type ZohoLastPrice,
-  getZohoDealDetail,
-  type ZohoDealDetail,
-  type ZohoMaterialHit,
-  docQuoteRefs,
   type ZohoAccount,
   type ZohoShipToInfo,
   type ZohoDeal,
@@ -50,17 +36,16 @@ import {
 } from '../../api/zoho';
 import type { CompareField } from '../../api/compare';
 import CompareModal, { type CompareCandidateItem } from './CompareModal';
-import Modal, { ModalHeader } from '../Modal';
-import MaterialSearchSelect, { type MaterialSearchOption } from './MaterialSearchSelect';
+import MaterialSearchSelect from './MaterialSearchSelect';
 import { useMeta } from '../../state/MetaContext';
 
 /* Ports mappingCards()/cmpCard()/sideList()/statusChip()/uomCell(). */
 
-function SideList({ items, side, system = 'SAP' }: { items?: MapField[]; side: 'doc' | 'sap'; system?: string }) {
+function SideList({ items, side }: { items?: MapField[]; side: 'doc' | 'sap' }) {
   if (!items || !items.length)
     return (
       <div className="hint" style={{ padding: '6px 0' }}>
-        {side === 'sap' ? `No data found in ${system} yet` : '—'}
+        {side === 'sap' ? 'No data found in SAP yet' : '—'}
       </div>
     );
   return (
@@ -101,97 +86,15 @@ function StatusChip({ st }: { st: string }) {
   return <span className="badge b-idle">Pending Mapping</span>;
 }
 
-/* MGT: the matched Material's fields with Zoho wording (the mapping builds them with SAP labels), no
-   SAP-only Plant / base unit, and the unit calculation spelled out on the quantity row. */
-function zohoItemFields(r: MapEntry, line: DocModel['lines'][number]): MapField[] {
-  const rename: Record<string, string> = {
-    'SAP Code (Material)': 'Zoho Material Code',
-    'Material Code (internal)': 'Material Code (internal)',
-    'Quantity to SAP': 'Quantity to Zoho',
-  };
-  const fmt = (n: number) => n.toLocaleString('en-US', { maximumFractionDigits: 6 });
-  return (r.sap || [])
-    .filter((f) => !['Plant', 'Base Unit in SAP'].includes(f.label))
-    .map((f) => {
-      if (f.label !== 'Quantity to SAP') return { ...f, label: rename[f.label] ?? f.label };
-      const u = r.uom;
-      const qty = num(line.qty);
-      const factor = Number(u?.factor);
-      const docUom = String(line.uom || '').trim();
-      let calc = '';
-      if (u?.sapUom && qty > 0 && factor > 0 && factor !== 1) {
-        const per = 1 / factor;
-        calc = Math.abs(per - Math.round(per)) < 1e-6
-          ? `1 ${u.sapUom} = ${fmt(Math.round(per))} ${docUom}`
-          : `1 ${docUom} = ${fmt(factor)} ${u.sapUom}`;
-      }
-      return { ...f, label: 'Quantity to Zoho', value: calc ? `${f.value} (${calc})` : f.value };
-    });
-}
-
-/* Zoho Material Name (Materials module Product_Name) per Material Code, shared by every card on the
-   page: one lookup per code. null = not found in Zoho. */
-const zohoNameCache = new Map<string, Promise<string | null>>();
-function zohoMaterialName(code: string): Promise<string | null> {
-  const key = code.trim().toUpperCase();
-  let p = zohoNameCache.get(key);
-  if (!p) {
-    p = searchZohoMaterials(code.trim(), 10)
-      .then((r) => r.materials.find((m) => (m.code || '').trim().toUpperCase() === key)?.name?.trim() || null)
-      .catch(() => { zohoNameCache.delete(key); return null; });
-    zohoNameCache.set(key, p);
-  }
-  return p;
-}
-
-/* MGT "Data from Zoho CRM" column (12 Nov 2026): the Description row shows the Material Name from
-   Zoho -- not the CustomerMaterial text, which is another customer's own wording for the item. The
-   name comes from the selected Deal's items when the code is there, else from Zoho Materials. */
-function ZohoItemSideList({ r, line, dealItems }: { r: MapEntry; line: DocModel['lines'][number]; dealItems?: ZohoDealItem[] }) {
-  const code = String(r.code || '').trim();
-  const fromDeal = (dealItems || [])
-    .find((it) => (it.materialCode || '').trim().toUpperCase() === code.toUpperCase())?.materialName?.trim() || '';
-  const [zohoName, setZohoName] = useState<{ code: string; name: string | null } | null>(null);
-  useEffect(() => {
-    if (!code || fromDeal) return;
-    let cancelled = false;
-    void zohoMaterialName(code).then((name) => { if (!cancelled) setZohoName({ code, name }); });
-    return () => { cancelled = true; };
-  }, [code, fromDeal]);
-  const name = fromDeal || (zohoName?.code === code ? zohoName.name : undefined);
-  const items = zohoItemFields(r, line).map((f) => f.label !== 'Description' ? f : {
-    label: 'Material Name',
-    value: name === undefined ? 'Reading from Zoho…' : name || '—',
-    match: null,
-  });
-  return <SideList items={items} side="sap" system="Zoho CRM" />;
-}
-
-/* "1 DR = 160 KG · Material Group" -- the second line of a Zoho option in the Material dropdown. */
-function zohoOptionHint(it: { unit?: string | null; conversionRatio?: number | null; subUnit?: string | null; materialGroup?: string | null }) {
-  const r = Number(it.conversionRatio);
-  const unit = it.unit ? (r > 0 && it.subUnit ? `1 ${it.unit} = ${r.toLocaleString('en-US', { maximumFractionDigits: 3 })} ${it.subUnit}` : `Unit ${it.unit}`) : '';
-  return [unit, it.materialGroup || ''].filter(Boolean).join(' · ') || undefined;
-}
-
-const zohoHitAsItem = (m: ZohoMaterialHit): ZohoDealItem => ({
-  materialId: m.id, materialCode: m.code, materialName: m.name, materialDescription: m.description, materialGroup: m.materialGroup,
-  unit: m.unit, conversionRatio: m.conversionRatio, subUnit: m.subUnit,
-});
-
 function CmpCard({
   no,
   title,
   r,
   picker,
   sapSlot,
-  sapExtra,
   sourceLabel,
-  codeLabel = 'SAP',
   children,
 }: {
-  /** Name of the system the matched code belongs to, on the header badge ("SAP" / "Zoho"). */
-  codeLabel?: string;
   no: string | number;
   title: string;
   r: MapEntry;
@@ -200,8 +103,6 @@ function CmpCard({
    *  (or, for an MGT-opened Sales Order, Zoho CRM) search instead of the static
    *  "No data found in SAP yet" placeholder. */
   sapSlot?: React.ReactNode;
-  /** Shown under the right-hand column's content (e.g. other customer codes as suggestions). */
-  sapExtra?: React.ReactNode;
   /** Label for the right-hand column when it isn't SAP — e.g. "Data from Zoho CRM" for an
    *  MGT-opened Sales Order's Customer card. Defaults to "Data from SAP". */
   sourceLabel?: string;
@@ -215,8 +116,8 @@ function CmpCard({
         <b>{title}</b>
         <StatusChip st={st} />
         {r.sapCode && (
-          <span className="badge b-ok" title={`Matched ${codeLabel} code — sent to ${codeLabel} only after you submit`}>
-            {codeLabel}: {r.sapCode}
+          <span className="badge b-ok" title="Matched SAP master code — posted to SAP only after you submit">
+            SAP: {r.sapCode}
           </span>
         )}
         <span className="hint">{r.method || ''}</span>
@@ -231,8 +132,7 @@ function CmpCard({
         <div className="cmp-arrow">→</div>
         <div className="cmp-col sap">
           <div className="cmp-label"><i className="fa-solid fa-building-columns" /> {sourceLabel ?? 'Data from SAP'}</div>
-          {sapSlot ?? <SideList items={r.sap} side="sap" system={codeLabel === 'Zoho' ? 'Zoho CRM' : codeLabel} />}
-          {sapExtra}
+          {sapSlot ?? <SideList items={r.sap} side="sap" />}
         </div>
       </div>
       {children}
@@ -550,214 +450,6 @@ function suggestedMaterialKeyword(desc: string): string {
   return (codeish || [...tokens].sort((a, b) => b.length - a.length)[0] || '').trim();
 }
 
-/* Highlights the parts of a SAP / Zoho material name that also appear in the document line (its
-   description or the customer's code): any run of 4+ characters in a row, case-insensitive, with at
-   least 3 letters/digits in it (so "(1*1" or " KG " alone are not marked). Display only. */
-const HL_MIN = 4;
-const hlSignificant = (seg: string) => (seg.match(/[A-Za-z0-9\u0E00-\u0E7F]/g) || []).length >= 3;
-function Hl({ text, against }: { text?: string | null; against: (string | null | undefined)[] }) {
-  const t = String(text ?? '');
-  const src = against.map((a) => String(a ?? '').toLocaleLowerCase()).filter((a) => a.trim().length >= HL_MIN).join('\u0000');
-  if (!t || !src) return <>{t}</>;
-  const low = t.toLocaleLowerCase();
-  const out: React.ReactNode[] = [];
-  let plain = '';
-  let i = 0;
-  while (i < t.length) {
-    let len = 0;
-    while (i + len < t.length && src.includes(low.slice(i, i + len + 1))) len++;
-    const seg = t.slice(i, i + len);
-    if (len >= HL_MIN && hlSignificant(seg)) {
-      if (plain) { out.push(plain); plain = ''; }
-      out.push(
-        <mark key={i} style={{ background: 'rgba(255, 196, 0, .38)', color: 'inherit', borderRadius: 3, padding: '0 1px' }}>
-          {seg}
-        </mark>,
-      );
-      i += len;
-    } else {
-      plain += t[i];
-      i++;
-    }
-  }
-  if (plain) out.push(plain);
-  return <>{out}</>;
-}
-
-/** A Last Price that SAP / OCR history actually has stands out in red (user request, 15 Oct 2026). */
-const LAST_PRICE_STYLE: React.CSSProperties = { color: 'var(--red, #c0392b)', fontWeight: 700 };
-
-/* One "what has this customer bought before" lookup per customer, shared by every Material row of
-   the document (and any other document of the same customer opened in this tab). A failed lookup
-   is dropped from the cache so the next row can try again. */
-// A failed lookup is remembered as an error (shown on the card, not hidden as "no history") but is
-// dropped from the cache so the next card / reopen tries again.
-type SoldLookup = { items: SapCustomerMaterial[]; error: string | null };
-const soldMaterialsCache = new Map<string, Promise<SoldLookup>>();
-function loadSoldMaterials(customer: string): Promise<SoldLookup> {
-  let p = soldMaterialsCache.get(customer);
-  if (!p) {
-    p = getSapCustomerMaterials(customer)
-      .then((r): SoldLookup => {
-        if (!Array.isArray(r?.results)) {
-          soldMaterialsCache.delete(customer);
-          return { items: [], error: 'Unexpected response from the server (is the backend up to date?)' };
-        }
-        return { items: r.results, error: null };
-      })
-      .catch((e): SoldLookup => {
-        soldMaterialsCache.delete(customer);
-        const msg = String(e?.message || '');
-        return {
-          items: [],
-          error: e?.status === 404 || /404|not found/i.test(msg)
-            ? 'The server does not have the sales-history lookup yet — rebuild/restart the backend'
-            : 'Could not read the sales history: ' + (msg || 'request failed'),
-        };
-      });
-    soldMaterialsCache.set(customer, p);
-  }
-  return p;
-}
-
-/** history: null while loading (or no customer yet), [] when there is none. */
-function useSoldMaterials(customer?: string): { history: SapCustomerMaterial[] | null; error: string | null } {
-  const [state, setState] = useState<{ history: SapCustomerMaterial[] | null; error: string | null }>({ history: null, error: null });
-  useEffect(() => {
-    const cust = (customer || '').trim();
-    setState({ history: null, error: null });
-    if (!cust) return;
-    let cancelled = false;
-    loadSoldMaterials(cust).then((r) => { if (!cancelled) setState({ history: r.items, error: r.error }); });
-    return () => { cancelled = true; };
-  }, [customer]);
-  return state;
-}
-
-interface RankedSold { h: SapCustomerMaterial; score: number }
-
-/* Closest to this document line first (SAP text and the customer's own wording on earlier orders
-   both count; the customer's code on the line matching the SAP code counts most), then most
-   recently sold. */
-function rankSoldMaterials(items: SapCustomerMaterial[], docDesc: string, docCode?: string): RankedSold[] {
-  const code = (docCode || '').trim().toUpperCase();
-  return items
-    .map((h, idx) => {
-      let score = Math.max(
-        materialMatchScore(docDesc, h.materialDescription),
-        materialMatchScore(docDesc, h.docDescription || ''),
-      );
-      if (code && h.materialCode.toUpperCase() === code) score += 2;
-      return { h, score, idx };
-    })
-    .sort((a, b) => b.score - a.score || a.idx - b.idx)
-    .map(({ h, score }) => ({ h, score }));
-}
-
-function SoldMaterialsList({
-  ranked,
-  disabled,
-  onUse,
-  limit = 5,
-  docDesc,
-  docCode,
-}: {
-  ranked: RankedSold[];
-  disabled?: boolean;
-  onUse: (m: SapMaterial) => void;
-  limit?: number;
-  /** The document line's own text / code -- matching parts of each name are highlighted. */
-  docDesc?: string;
-  docCode?: string;
-}) {
-  const [showAll, setShowAll] = useState(false);
-  const matched = ranked.filter((x) => x.score > 0).length;
-  const visible = showAll ? ranked : ranked.slice(0, limit);
-  return (
-    <div style={{ marginBottom: 8 }}>
-      <div className="hint" style={{ padding: '6px 0', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <span>
-          <i className="fa-solid fa-clock-rotate-left" /> <b>Previously sold to this customer</b> —{' '}
-          {matched > 0 ? `${matched} of ${ranked.length} look like this line` : `${ranked.length} items, none look like this line`}{' '}
-          (last 12 months)
-        </span>
-        {ranked.length > limit && (
-          <button className="btn sm" onClick={() => setShowAll((v) => !v)}>
-            {showAll ? 'Show fewer' : `Show all (${ranked.length})`}
-          </button>
-        )}
-      </div>
-      <table className="cmp">
-        <tbody>
-          {visible.map(({ h }) => (
-            <tr key={'sold-' + h.materialCode}>
-              <td>
-                <b><Hl text={h.materialCode} against={[docCode]} /></b> —{' '}
-                {h.materialDescription ? <Hl text={h.materialDescription} against={[docDesc, docCode]} /> : '—'}
-                {h.docDescription && h.docDescription !== h.materialDescription && (
-                  <div className="hint">On the customer's earlier order: <Hl text={h.docDescription} against={[docDesc, docCode]} /></div>
-                )}
-                <div className="hint" style={{ marginTop: 3 }}>
-                  <i className="fa-solid fa-tag" /> Last Price:{' '}
-                  {h.lastPrice != null
-                    ? <span style={LAST_PRICE_STYLE}>{`${h.lastPrice.toLocaleString()} / ${h.unit || 'unit'}`}</span>
-                    : '—'}
-                  {h.lastDate ? ` (${h.lastDate})` : ''} · {h.sources.join(' + ')}
-                </div>
-              </td>
-              <td>
-                <button
-                  className="btn sm primary"
-                  disabled={disabled}
-                  onClick={() => onUse({ materialCode: h.materialCode, materialDescription: h.materialDescription })}
-                >
-                  Use &amp; Save
-                </button>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-/* Shown in a not-yet-mapped Material row's "Data from SAP" column before anyone opens Search SAP:
-   what this customer has bought before, closest to the line first. Falls back to the card's usual
-   content when there is no customer or no history. */
-function SoldMaterialsSuggestions({
-  customer,
-  docDescription,
-  docCode,
-  disabled,
-  onUse,
-  fallback,
-}: {
-  customer?: string;
-  docDescription?: string;
-  docCode?: string;
-  disabled?: boolean;
-  onUse: (m: SapMaterial) => void;
-  fallback: React.ReactNode;
-}) {
-  const { history, error } = useSoldMaterials(customer);
-  if (!(customer || '').trim())
-    return <>{fallback}<div className="hint" style={{ padding: '2px 0 6px' }}>Match the customer first to see what they bought before.</div></>;
-  if (history === null)
-    return <div className="hint" style={{ padding: '6px 0' }}>Checking what this customer bought before…</div>;
-  if (error)
-    return <>{fallback}<div className="hint" style={{ padding: '2px 0 6px' }}><i className="fa-solid fa-triangle-exclamation" /> {error}</div></>;
-  if (history.length === 0)
-    return <>{fallback}<div className="hint" style={{ padding: '2px 0 6px' }}>No sales to this customer in the last 12 months — use "Search SAP".</div></>;
-  return (
-    <>
-      <SoldMaterialsList ranked={rankSoldMaterials(history, (docDescription || '').trim(), docCode)} disabled={disabled} onUse={onUse}
-        docDesc={docDescription} docCode={docCode} />
-      <div className="hint" style={{ padding: '2px 0 6px' }}>Not in the list? Use "Search SAP" to look up other materials.</div>
-    </>
-  );
-}
-
 /* SAP material search shown in the Material card's "Data from SAP" column, mirroring
    SapCustomerPanel: it lists the closest-matching SAP materials (sorted most-similar first) with a
    one-click "Use & Save", plus a manual search box to refine the keyword. Picking one hands the
@@ -793,22 +485,16 @@ function SapMaterialPanel({
   // Last Price per result material for THIS customer. undefined = not fetched yet, null = looked up
   // but SAP had no prior billing, object = found. Best-effort: a failed lookup just shows nothing.
   const [lastPrices, setLastPrices] = useState<Record<string, SapLastPrice | null>>({});
-  // What this customer bought before (one shared lookup per customer, see loadSoldMaterials).
-  const { history, error: historyError } = useSoldMaterials(customer);
-  const historyByCode = new Map((history || []).map((h) => [h.materialCode.toUpperCase(), h]));
 
   // Fetch each candidate's Last Price once the SAP results (and the customer) are known, so the
-  // price shows in the list before the person picks a row. Materials already in the customer's
-  // sales history take their price from there; only the rest cost one call each, in parallel,
-  // each best-effort.
+  // price shows in the list before the person picks a row. One call per result material — usually
+  // only a handful — run in parallel; each resolves independently and best-effort.
   useEffect(() => {
     const cust = (customer || '').trim();
     if (!cust || results.length === 0) { setLastPrices({}); return; }
-    if (history === null) return; // wait for the history so its materials are not fetched twice
-    const known = new Set(history.map((h) => h.materialCode.toUpperCase()));
     let cancelled = false;
     setLastPrices({});
-    Promise.all(results.filter((m) => !known.has(m.materialCode.toUpperCase())).map(async (m) => {
+    Promise.all(results.map(async (m) => {
       try {
         const r = await getSapLastPrice(cust, m.materialCode);
         return [m.materialCode, r.price] as const;
@@ -822,29 +508,19 @@ function SapMaterialPanel({
       setLastPrices(next);
     });
     return () => { cancelled = true; };
-  }, [results, customer, history]);
-
-  const lastPriceText = (materialCode: string) => {
-    const h = historyByCode.get(materialCode.toUpperCase());
-    if (h)
-      return h.lastPrice != null
-        ? `${h.lastPrice.toLocaleString()} / ${h.unit || 'unit'}${h.lastDate ? ` (${h.lastDate})` : ''}`
-        : `sold before${h.lastDate ? ` (${h.lastDate})` : ''}`;
-    const lp = lastPrices[materialCode];
-    return lp === undefined
-      ? 'Loading…'
-      : lp
-        ? `${lp.pricePerUnit.toLocaleString()} / ${lp.unit || 'unit'}${lp.creationDate ? ` (${lp.creationDate})` : ''}`
-        : 'No sales history with this customer';
-  };
+  }, [results, customer]);
 
   const renderLastPrice = (materialCode: string) => {
     if (!customer) return null;
-    const hasPrice = historyByCode.get(materialCode.toUpperCase())?.lastPrice != null || !!lastPrices[materialCode];
+    const lp = lastPrices[materialCode];
     return (
       <div className="hint" style={{ marginTop: 3 }}>
-        <i className="fa-solid fa-tag" /> Last Price:{' '}
-        {hasPrice ? <span style={LAST_PRICE_STYLE}>{lastPriceText(materialCode)}</span> : lastPriceText(materialCode)}
+        <i className="fa-solid fa-tag" />{' '}
+        {lp === undefined
+          ? 'Last Price: loading…'
+          : lp
+            ? `Last Price: ${lp.pricePerUnit.toLocaleString()} / ${lp.unit || 'unit'}${lp.creationDate ? ` (${lp.creationDate})` : ''}`
+            : 'Last Price: no sales history with this customer'}
       </div>
     );
   };
@@ -911,83 +587,39 @@ function SapMaterialPanel({
 
   const hint = (text: string) => <div className="hint" style={{ padding: '6px 0' }}>{text}</div>;
 
-  // First (automatic) search only: the customer's own sales history comes first, closest to this
-  // line on top. Once the person types their own keyword (appliedQuery set) only that keyword's
-  // SAP results are shown.
-  const autoMode = appliedQuery === null;
-  const soldRanked = autoMode && history && history.length > 0 ? rankSoldMaterials(history, docDesc, docCode) : [];
-  const soldNode = soldRanked.length > 0
-    ? <SoldMaterialsList ranked={soldRanked} disabled={disabled} onUse={onUse} docDesc={docDesc} docCode={docCode} />
-    : autoMode && customer && history === null
-      ? hint('Checking what this customer bought before…')
-      : autoMode && customer && historyError
-        ? hint('Sales history: ' + historyError)
-        : null;
-  const soldCodes = new Set(soldRanked.map((x) => x.h.materialCode.toUpperCase()));
-  // In the automatic search, a material already listed under the sales history isn't repeated.
-  const keywordResults = autoMode ? results.filter((m) => !soldCodes.has(m.materialCode.toUpperCase())) : results;
-
   if (!query || query.length < 2)
-    return <>{soldNode}<div className="hint" style={{ padding: '6px 0' }}><div>Type a search term to look up Material in SAP</div>{renderSearchBox()}</div></>;
-  if (loading) return <>{soldNode}{hint('Searching SAP…')}</>;
+    return <div className="hint" style={{ padding: '6px 0' }}><div>Type a search term to look up Material in SAP</div>{renderSearchBox()}</div>;
+  if (loading) return hint('Searching SAP…');
   if (error)
-    return <>{soldNode}<div className="hint" style={{ padding: '6px 0' }}><div>SAP search is temporarily unavailable.</div>{renderSearchBox()}</div></>;
-  if (searched && keywordResults.length === 0)
+    return <div className="hint" style={{ padding: '6px 0' }}><div>SAP search is temporarily unavailable.</div>{renderSearchBox()}</div>;
+  if (searched && results.length === 0)
     return (
-      <>
-        {soldNode}
-        <div className="hint" style={{ padding: '6px 0' }}>
-          <div>
-            {results.length > 0
-              ? `No other match for "${query}" in SAP — try another search term, or use "+ Add New Item"`
-              : `Not found in SAP — try another search term, or use "+ Add New Item"`}
-          </div>
-          {renderSearchBox()}
-        </div>
-      </>
+      <div className="hint" style={{ padding: '6px 0' }}>
+        <div>Not found in SAP — try another search term, or use "+ Add New Item"</div>
+        {renderSearchBox()}
+      </div>
     );
 
   // Closest first: rank every candidate against the document's line description.
-  const sorted = [...keywordResults]
+  const sorted = [...results]
     .map((m) => ({ m, score: materialMatchScore(docDesc, m.materialDescription) }))
     .sort((a, b) => b.score - a.score);
 
-  const soldCandidates: CompareCandidateItem<SapMaterial>[] = soldRanked.slice(0, 10).map(({ h }) => ({
-    id: h.materialCode,
-    label: h.materialCode,
-    fields: [
-      { label: 'Material Code', value: h.materialCode },
-      { label: 'Description', value: h.materialDescription },
-      { label: 'Last sold to this customer', value: h.lastDate || '—' },
-      ...(customer ? [{ label: 'Last Price', value: lastPriceText(h.materialCode) }] : []),
-    ],
-    raw: { materialCode: h.materialCode, materialDescription: h.materialDescription },
-  }));
-  const aiCandidates: CompareCandidateItem<SapMaterial>[] = [...soldCandidates, ...sorted.map(({ m }) => ({
+  const aiCandidates: CompareCandidateItem<SapMaterial>[] = sorted.map(({ m }) => ({
     id: m.materialCode,
     label: m.materialCode,
     fields: [
       { label: 'Material Code', value: m.materialCode },
       { label: 'Description', value: m.materialDescription },
-      ...(customer ? [{ label: 'Last Price', value: lastPriceText(m.materialCode) }] : []),
     ],
     raw: m,
-  }))];
-
-  const visibleResults = sorted.slice(0, 5);
+  }));
 
   return (
     <>
-      {soldNode}
       <div className="hint" style={{ padding: '6px 0', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <span>
-          {soldRanked.length > 0 ? `Search "${query}": ` : ''}Found {sorted.length} matches in SAP — showing the {Math.min(sorted.length, 5)} closest matches:
-        </span>
-        {aiCandidates.length > 5 ? (
-          <button className="btn sm" onClick={() => setAiOpen(true)}>
-            <i className="fa-solid fa-table-list" /> See more &amp; compare ({aiCandidates.length})
-          </button>
-        ) : aiCandidates.length > 1 && (
+        <span>Found {results.length} matches in SAP — sorted by closest, pick one:</span>
+        {results.length > 1 && (
           <button className="btn sm" onClick={() => setAiOpen(true)}>
             <i className="fa-solid fa-wand-magic-sparkles" /> Ask AI to match
           </button>
@@ -995,10 +627,10 @@ function SapMaterialPanel({
       </div>
       <table className="cmp">
         <tbody>
-          {visibleResults.map(({ m }) => (
+          {sorted.map(({ m }) => (
             <tr key={m.materialCode}>
               <td>
-                <b><Hl text={m.materialCode} against={[docCode]} /></b> — <Hl text={m.materialDescription} against={[docDesc, docCode]} />
+                <b>{m.materialCode}</b> — {m.materialDescription}
                 {renderLastPrice(m.materialCode)}
               </td>
               <td>
@@ -1044,263 +676,89 @@ function ZohoMaterialPanel({
   docCode,
   disabled,
   onUse,
-  allowZohoSearch,
-  accountCode,
-  docQty,
-  docUom,
 }: {
-  /** The matched customer's Zoho Account Code -- for its Last Price per Material. */
-  accountCode?: string;
-  /** The document line's own quantity and unit -- to show what they become in the Material's Unit. */
-  docQty?: unknown;
-  docUom?: string;
   dealItems: ZohoDealItem[];
   docDescription?: string;
   docCode?: string;
   disabled?: boolean;
   onUse: (item: ZohoDealItem) => void;
-  /** No Deal, or a non-WCD Deal (27 Oct 2026): the line may be any Zoho Material, so a search of
-   *  the whole Materials module is offered as well. A WCD Deal only takes its own items. */
-  allowZohoSearch?: boolean;
 }) {
-  // Zoho-style dropdown (5 Nov 2026): type or paste, the Deal's items filter as you type.
   const [query, setQuery] = useState('');
+  // Filters only when the person explicitly searches (Search button or Enter) -- not live as
+  // they type, per user request -- so `appliedQuery` (not `query`) drives the filter below.
+  const [appliedQuery, setAppliedQuery] = useState('');
+  const runSearch = () => setAppliedQuery(query);
   const hint = (text: string) => <div className="hint" style={{ padding: '6px 0' }}>{text}</div>;
-  // Before any early return (hooks must run in the same order every render).
-  const dealLastPrices = useLastPrices(accountCode, (dealItems || []).map((it) => it.materialCode || ''));
-  const zohoSearch = allowZohoSearch ? (
-    <ZohoMaterialSearch docDescription={docDescription} disabled={disabled} onUse={onUse} open={!dealItems?.length} accountCode={accountCode}
-      docQty={docQty} docUom={docUom} />
-  ) : null;
   if (!dealItems || dealItems.length === 0)
-    return zohoSearch ?? hint('Select a Deal first to load its Ordered Items from Zoho');
+    return hint('Select a Deal first to load its Ordered Items from Zoho');
 
   const docDesc = (docDescription || '').trim();
   const code = (docCode || '').trim().toLowerCase();
   const sorted = [...dealItems]
     .map((it) => {
       const codeHit = code.length > 0 && (it.materialCode || '').trim().toLowerCase() === code;
-      const score = (codeHit ? 1000 : 0) + Math.max(
-        materialMatchScore(docDesc, it.materialDescription || ''),
-        materialMatchScore(docDesc, it.materialName || ''));
+      const score = (codeHit ? 1000 : 0) +
+        materialMatchScore(docDesc, it.materialName || it.materialDescription || '');
       return { it, score };
     })
     .sort((a, b) => b.score - a.score);
-  // Closest to the document line first; once something is typed / pasted the dropdown re-ranks by
-  // words in common (MaterialSearchSelect fuzzy mode).
-  const options: MaterialSearchOption[] = sorted
-    .filter(({ it }) => (it.materialCode || '').trim())
-    .map(({ it }) => ({
-      value: (it.materialCode || '').trim(),
-      description: it.materialDescription || it.materialName || '',
-      label: `${(it.materialCode || '').trim()} — ${it.materialDescription || it.materialName || ''}`,
-      searchText: [it.materialName, it.materialDescription].filter(Boolean).join(' '),
-      hint: it.materialGroup || undefined,
-      source: 'deal' as const,
-      data: it,
-    }));
+  const normalizedQuery = appliedQuery.trim().toLocaleLowerCase();
+  const visible = normalizedQuery
+    ? sorted.filter(({ it }) =>
+        [it.materialCode, it.materialName, it.materialDescription, it.materialGroup]
+          .some((value) => (value || '').toLocaleLowerCase().includes(normalizedQuery)),
+      )
+    : sorted;
 
   return (
     <>
       <div className="hint" style={{ padding: '6px 0' }}>
-        Items from this Deal ({dealItems.length}) — click the box to pick one (closest first), or type / paste
-        the code or name to filter:
+        Items from this Deal ({dealItems.length}) — sorted by closest, pick one to save as a CustomerMaterial:
       </div>
-      <MaterialSearchSelect
-        options={options}
-        value=""
-        query={query}
-        onQueryChange={setQuery}
-        fuzzy
-        disabled={disabled}
-        emptyLabel="Pick a Deal item, or paste the PO line…"
-        searchPlaceholder="Material code or name, or paste the PO line…"
-        ariaLabel="Search Material in Deal"
-        minWidth={260}
-        renderExtra={(o) => {
-          const it = o.data as ZohoDealItem;
-          return (
-            <>
-              <ConversionLine unit={it.unit} ratio={it.conversionRatio} subUnit={it.subUnit} docQty={docQty} docUom={docUom} />
-              <LastPriceLine price={dealLastPrices[(it.materialCode || '').trim().toUpperCase()]} />
-            </>
-          );
-        }}
-        onChange={(_v, o) => { if (o?.data) onUse(o.data as ZohoDealItem); }}
-      />
-      {dealLastPrices.__error && <div className="hint" style={{ color: 'var(--orange)' }}>Last Price could not be read from Zoho: {dealLastPrices.__error}</div>}
-      {zohoSearch}
+      <table className="cmp">
+        <tbody>
+          {visible.map(({ it }, idx) => {
+            const label = it.materialName || it.materialDescription || '';
+            return (
+              <tr key={(it.materialCode || it.materialId || 'row') + ':' + idx}>
+                <td>
+                  <b>{it.materialCode || '(no code)'}</b>{label ? ' — ' + label : ''}
+                  {it.materialGroup && <div className="hint">{it.materialGroup}</div>}
+                </td>
+                <td>
+                  <button
+                    className="btn sm primary"
+                    disabled={disabled || !(it.materialCode || '').trim()}
+                    onClick={() => onUse(it)}
+                  >
+                    Use &amp; Save
+                  </button>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <div className="hint" style={{ padding: '6px 0' }}>
+        <div>Not the right item? Type a Material name or code to filter the results</div>
+        <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <input
+            type="search"
+            className="txt"
+            style={{ minWidth: 220 }}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') runSearch(); }}
+            placeholder="Material name or code…"
+            aria-label="Search Material in Deal"
+          />
+          <button className="btn sm" onClick={runSearch} disabled={!query.trim() && !appliedQuery}>
+            <i className="fa-solid fa-magnifying-glass" /> Search
+          </button>
+          {normalizedQuery && <span>Found {visible.length} matches</span>}
+        </div>
+      </div>
     </>
-  );
-}
-
-/* This customer's last price per Material Code (Zoho Last Prices), keyed by upper-cased code. */
-function useLastPrices(accountCode: string | undefined, codes: string[]) {
-  // Why nothing could be read (shown under the list, so an empty Last Price is never a silent failure).
-  const [lastPriceError, setLastPriceError] = useState<string | null>(null);
-  const key = [...new Set(codes.map((c) => c.trim()).filter(Boolean))].sort().join(',');
-  const [prices, setPrices] = useState<Record<string, ZohoLastPrice>>({});
-  useEffect(() => {
-    setPrices({});
-    setLastPriceError(null);
-    if (!accountCode || !key) return;
-    let cancelled = false;
-    getZohoLastPrices(accountCode, key.split(','))
-      .then((r) => {
-        if (cancelled) return;
-        const map: Record<string, ZohoLastPrice> = {};
-        r.prices.forEach((p) => { map[p.materialCode.trim().toUpperCase()] = p; });
-        setPrices(map);
-      })
-      .catch((e) => { if (!cancelled) setLastPriceError(e?.message || 'Zoho CRM lookup failed'); });
-    return () => { cancelled = true; };
-  }, [accountCode, key]);
-  return { ...prices, __error: lastPriceError } as Record<string, ZohoLastPrice> & { __error?: string | null };
-}
-
-/* "1 DR = 160 KG", plus what the document's own quantity becomes in the Unit when the document is in
-   the sub-unit ("1,600 KG = 10 DR") -- the Sales Order is sent in the Unit. */
-function ConversionLine({ unit, ratio, subUnit, docQty, docUom }: {
-  unit?: string | null; ratio?: number | null; subUnit?: string | null; docQty?: unknown; docUom?: string;
-}) {
-  const r = Number(ratio);
-  if (!unit) return null;
-  const hasRatio = r > 0 && !!subUnit;
-  const qty = num(docQty);
-  const du = String(docUom || '').trim().toLowerCase();
-  const fmt = (n: number) => n.toLocaleString('en-US', { maximumFractionDigits: 3 });
-  const inUnit = hasRatio && qty > 0 && du === String(subUnit).trim().toLowerCase() ? qty / r : null;
-  return (
-    <div style={{ fontSize: 12, marginTop: 2 }}>
-      <span className="hint">Unit</span>{' '}
-      <b>{hasRatio ? `1 ${unit} = ${fmt(r)} ${subUnit}` : unit}</b>
-      {inUnit != null && <span className="hint"> · {fmt(qty)} {subUnit} = <b>{fmt(inUnit)} {unit}</b></span>}
-    </div>
-  );
-}
-
-function LastPriceLine({ price }: { price?: ZohoLastPrice }) {
-  if (!price) return null;
-  return (
-    <div style={{ fontSize: 12, marginTop: 2 }} title={price.salesOrderName ? `From ${price.salesOrderName}` : undefined}>
-      <span className="hint">Last Price</span>{' '}
-      <b style={{ fontVariantNumeric: 'tabular-nums' }}>{price.price.toLocaleString('en-US', { maximumFractionDigits: 2 })}</b>
-      {price.updateDate && <span className="hint"> · {formatDate(price.updateDate)}</span>}
-    </div>
-  );
-}
-
-/* Search the whole Zoho Materials module (code or name) for one document line -- shown when the
-   document has no Deal, or its Deal is not WCD, so the item doesn't have to be one of the Deal's
-   own items. Picking a result saves it as a CustomerMaterial, like picking a Deal item. */
-function ZohoMaterialSearch({
-  docDescription,
-  disabled,
-  onUse,
-  open,
-  accountCode,
-  docQty,
-  docUom,
-}: {
-  docDescription?: string;
-  disabled?: boolean;
-  onUse: (item: ZohoDealItem) => void;
-  /** Start opened with a first search (no Deal items to offer instead). */
-  open: boolean;
-  accountCode?: string;
-  docQty?: unknown;
-  docUom?: string;
-}) {
-  // Search on demand (Megachem, 10 Nov 2026): Megachem's codes differ from the customers' codes, so
-  // nothing is searched automatically from the PO line -- CS types or pastes a Material Code or Name
-  // and presses Search (or Enter). The backend searches Material Code first, then Material Name
-  // (ZohoMaterialClient.SearchAsync); Material Description is not searched.
-  void docDescription;
-  const [shown, setShown] = useState(open);
-  const [query, setQuery] = useState('');
-  const [searchedFor, setSearchedFor] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [results, setResults] = useState<ZohoMaterialHit[] | null>(null);
-  const searchLastPrices = useLastPrices(accountCode, (results || []).map((m) => m.code || ''));
-  const runId = useRef(0);
-
-  const runSearch = () => {
-    const t = query.replace(/\s+/g, ' ').trim();
-    if (t.length < 2 || busy) return;
-    const id = ++runId.current;
-    setSearchedFor(t);
-    setBusy(true);
-    setError(null);
-    searchZohoMaterials(t)
-      .then((r) => { if (runId.current === id) setResults(r.materials.filter((m) => (m.code || '').trim())); })
-      .catch((e) => { if (runId.current === id) { setResults(null); setError(e?.message || 'Zoho CRM search failed'); } })
-      .finally(() => { if (runId.current === id) setBusy(false); });
-  };
-
-  if (!shown)
-    return (
-      <div style={{ padding: '6px 0' }}>
-        <button className="btn sm" onClick={() => setShown(true)}>
-          <i className="fa-solid fa-magnifying-glass" /> Search all Zoho Materials
-        </button>
-      </div>
-    );
-
-  const options: MaterialSearchOption[] = (results || []).map((m) => ({
-    value: (m.code || '').trim(),
-    description: m.description || m.name || '',
-    label: `${(m.code || '').trim()} — ${m.description || m.name || ''}`,
-    searchText: [m.name, m.description].filter(Boolean).join(' '),
-    hint: m.materialGroup || undefined,
-    source: 'zoho' as const,
-    data: m,
-  }));
-
-  return (
-    <div style={{ padding: '6px 0', display: 'flex', flexDirection: 'column', gap: 6 }}>
-      <div className="hint">
-        Search Zoho Materials — type or paste a Material Code or Name, press Search (or Enter), then pick from
-        the list (Material Code is searched first, then Material Name):
-      </div>
-      <MaterialSearchSelect
-        options={options}
-        value=""
-        query={query}
-        onQueryChange={setQuery}
-        onSearch={runSearch}
-        noLocalFilter
-        loading={busy}
-        disabled={disabled}
-        idleText={searchedFor ? `No Material in Zoho matches “${searchedFor}”` : 'Type a Material Code or Name, then press Search'}
-        emptyLabel="Material Code or Name…"
-        searchPlaceholder="Material Code or Name…"
-        ariaLabel="Search Zoho Materials"
-        minWidth={260}
-        renderExtra={(o) => {
-          const m = o.data as ZohoMaterialHit;
-          return (
-            <>
-              <ConversionLine unit={m.unit} ratio={m.conversionRatio} subUnit={m.subUnit} docQty={docQty} docUom={docUom} />
-              <LastPriceLine price={searchLastPrices[(m.code || '').trim().toUpperCase()]} />
-            </>
-          );
-        }}
-        onChange={(_v, o) => { if (o?.data) onUse(zohoHitAsItem(o.data as ZohoMaterialHit)); }}
-      />
-      <div className="hint">
-        {busy
-          ? 'Searching Zoho…'
-          : error
-          ? `Zoho CRM search failed: ${error}`
-          : results
-          ? results.length
-            ? `${results.length} found for “${searchedFor}” — click the box to pick one`
-            : `No Material in Zoho matches “${searchedFor}” — try the code or another word of the name`
-          : ''}
-      </div>
-      {searchLastPrices.__error && <div className="hint" style={{ color: 'var(--orange)' }}>Last Price could not be read from Zoho: {searchLastPrices.__error}</div>}
-    </div>
   );
 }
 
@@ -1546,30 +1004,35 @@ function ZohoCustomerPanel({
 /* Every confirmed raw sub-field of one Sold-to/Ship-to address, shown as-is rather than only a
    collapsed joined string -- per request, pull everything Zoho has on file and just display it.
    Field names/order match the manual's own field tables (section 5.2.8 / 5.4.3). */
-/* A Zoho address (Sold-to / Ship-to) field by field, in Zoho's own field order. Rendered through
-   SideList so it has the same label/value font and weight as every other row on the card (12 Nov
-   2026: the Sold-to labels used to be the lighter "hint" style). prefix gives Zoho's labels, e.g.
-   "Sold to " -> "Sold to Street". Empty fields are skipped. */
-function AddressFieldRows({ info, prefix = '' }: { info: ZohoShipToInfo; prefix?: string }) {
+function AddressFieldRows({ info }: { info: ZohoShipToInfo }) {
   const allRows: [string, string | null | undefined][] = [
     ['Code', info.code],
+    ['House Number', info.houseNumber],
     ['Street', info.street],
     ['Street 2', info.street2],
     ['Street 3', info.street3],
     ['Street 4', info.street4],
     ['Street 5', info.street5],
-    ['House Number', info.houseNumber],
     ['District', info.district],
     ['City', info.city],
     ['Difference City', info.differenceCity],
     ['Post Code', info.postCode],
     ['Country / Reg', info.countryReg],
   ];
-  const rows: MapField[] = allRows
-    .map(([label, v]) => ({ label: prefix + label, value: String(v ?? '').trim(), match: null }))
-    .filter((f) => f.value !== '');
+  const rows = allRows.filter(([, v]) => !!v && v.trim() !== '');
   if (rows.length === 0) return <span className="hint">(no address fields on file)</span>;
-  return <SideList items={rows} side="sap" system="Zoho CRM" />;
+  return (
+    <table className="cmp">
+      <tbody>
+        {rows.map(([label, value]) => (
+          <tr key={label}>
+            <td className="hint">{label}</td>
+            <td>{value}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
 }
 
 /* SAP counterpart to AddressFieldRows above -- added 2026-09-22 so the live SAP search results
@@ -2089,119 +1552,6 @@ function ZohoShipToPanel({
    matched Zoho Account, every raw sub-field, purely as a side-by-side confirmation next to the
    document's own customerAddress. No "Use & Save" here: unlike Ship-to, there's no separate
    local master row to create -- the Sold-to address already lives on the Customer match itself. */
-/* A short summary of the matched Zoho Account under its name (29 Oct 2026): the Sold-to address
-   plus a few identifying fields -- branch, account type, sales employee, phone -- so the person can
-   see at a glance that it is the right customer. */
-function ZohoCustomerBrief({ customerCode, masters }: { customerCode?: string; masters: MastersData }) {
-  const accountCode: string | undefined = masters.customers.find((c) => c.CustomerCode === customerCode)?.ComcompyCodeSAP;
-  const [address, setAddress] = useState<string | null>(null);
-  const [fields, setFields] = useState<{ label: string; value: string }[]>([]);
-  const [state, setState] = useState<'idle' | 'loading' | 'error'>('idle');
-
-  useEffect(() => {
-    setAddress(null);
-    setFields([]);
-    if (!accountCode) return;
-    let cancelled = false;
-    setState('loading');
-    Promise.allSettled([getZohoAccountSoldToByCode(accountCode), getZohoAccountFullByCode(accountCode)])
-      .then(([sold, full]) => {
-        if (cancelled) return;
-        if (sold.status === 'fulfilled') setAddress(sold.value?.address || null);
-        if (full.status === 'fulfilled') {
-          const pick = (label: string) => full.value.fields.find((f) => String(f.label).toLowerCase() === label.toLowerCase())?.value;
-          setFields([
-            { label: 'Branch', value: pick('Branch Name') || '' },
-            { label: 'Account Type', value: pick('Account Type') || '' },
-            { label: 'Sales Employee', value: pick('Owner') || '' },
-            { label: 'Phone', value: pick('Phone') || '' },
-          ].filter((f) => f.value));
-        }
-        setState(sold.status === 'rejected' && full.status === 'rejected' ? 'error' : 'idle');
-      });
-    return () => { cancelled = true; };
-  }, [accountCode]);
-
-  if (!accountCode) return null;
-  if (state === 'loading') return <div className="hint" style={{ marginTop: 6 }}>Reading the customer from Zoho CRM…</div>;
-  if (state === 'error') return <div className="hint" style={{ marginTop: 6 }}>Zoho CRM customer details are temporarily unavailable.</div>;
-  if (!address && fields.length === 0) return null;
-  return (
-    <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed var(--g300)', display: 'flex', flexDirection: 'column', gap: 4 }}>
-      {address && (
-        <div style={{ display: 'flex', gap: 6 }}>
-          <i className="fa-solid fa-location-dot" style={{ color: 'var(--g500)', marginTop: 3 }} />
-          <span style={{ overflowWrap: 'anywhere' }}>{address}</span>
-        </div>
-      )}
-      {fields.length > 0 && (
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '2px 14px' }}>
-          {fields.map((f) => (
-            <span key={f.label}><span className="hint">{f.label}</span> <b>{f.value}</b></span>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/* MGT Ship-to, "Data from Zoho CRM" column (12 Nov 2026): the ship-to read live from the Zoho Account's
-   ship-tos (same list as the Ship-to dropdown), found by ShipToCode -- the local ShipTo master row
-   often has no address of its own. Megachem: shown field by field with Zoho's own labels (Ship to
-   Code, Ship to Street, ... Post Code, Country / Reg); no Location Name on this side. */
-const SHIPTO_ADDRESS_LABELS = ['House Number', 'Street', 'Street 2', 'Street 3', 'Street 4', 'Street 5',
-  'District', 'City', 'Difference City', 'Post Code', 'Country / Reg'];
-function ZohoShipToSideList({ items, customerCode, shipToCode }: { items?: MapField[]; customerCode?: string; shipToCode?: string }) {
-  const account = String(customerCode || '').trim();
-  const code = String(shipToCode || '').trim();
-  const [state, setState] = useState<{ key: string; info: ZohoShipToInfo | null; error?: boolean } | null>(null);
-  const key = account + '|' + code;
-  useEffect(() => {
-    if (!account || !code) return;
-    let cancelled = false;
-    getZohoAccountShipTosByCode(account)
-      .then((r) => {
-        if (cancelled) return;
-        const info = (r?.shipTos || []).find((s) => String(s.code || '').trim().toUpperCase() === code.toUpperCase()) || null;
-        setState({ key, info });
-      })
-      .catch(() => { if (!cancelled) setState({ key, info: null, error: true }); });
-    return () => { cancelled = true; };
-  }, [account, code, key]);
-
-  const base = (items || []).filter((f) => !SHIPTO_ADDRESS_LABELS.includes(f.label) && f.label !== 'Location Name');
-  if (!base.length || !account || !code) return <SideList items={items} side="sap" system="Zoho CRM" />;
-  const cur = state?.key === key ? state : null;
-  const info = cur?.info;
-  if (!info) {
-    const status: MapField = {
-      label: 'Ship to Address',
-      value: !cur ? 'Reading from Zoho…' : cur.error ? 'Zoho CRM is temporarily unavailable' : '— not found in Zoho for this ShipToCode —',
-      match: null,
-    };
-    return <SideList items={[...base, status]} side="sap" system="Zoho CRM" />;
-  }
-  // Same fields and labels as the Ship-to Information block in Zoho CRM; empty fields are skipped.
-  const zohoRows: [string, string | null | undefined][] = [
-    ['Ship to Code', info.code || code],
-    ['Ship to Street', info.street],
-    ['Ship to Street 2', info.street2],
-    ['Ship to Street 3', info.street3],
-    ['Ship to Street 4', info.street4],
-    ['Ship to Street 5', info.street5],
-    ['Ship to House Number', info.houseNumber],
-    ['Ship to District', info.district],
-    ['Ship to City', info.city],
-    ['Ship to Difference City', info.differenceCity],
-    ['Ship to Post Code', info.postCode],
-    ['Ship to Country / Reg', info.countryReg],
-  ];
-  const rows: MapField[] = zohoRows
-    .map(([label, v]) => ({ label, value: String(v ?? '').trim(), match: null }))
-    .filter((f) => f.value !== '');
-  return <SideList items={rows} side="sap" system="Zoho CRM" />;
-}
-
 function ZohoSoldToAddressPanel({ customerCode, masters }: { customerCode?: string; masters: MastersData }) {
   const accountId: string | undefined = masters.customers.find(
     (c) => c.CustomerCode === customerCode,
@@ -2238,7 +1588,7 @@ function ZohoSoldToAddressPanel({ customerCode, masters }: { customerCode?: stri
   if (loading) return <span className="hint">Reading Sold-to address from Zoho CRM…</span>;
   if (error) return <span className="hint">Zoho CRM information is temporarily unavailable.</span>;
   if (!info) return <span className="hint">(no address on file)</span>;
-  return <AddressFieldRows info={info} prefix="Sold to " />;
+  return <AddressFieldRows info={info} />;
 }
 
 // Credit limit / balance / payment terms / payment currency / Incoterms straight off the Zoho
@@ -2489,19 +1839,6 @@ function SapCustomerSapSide({
         </div>
       )}
       {areaStatus === 'loading' && <div className="hint" style={{ padding: '2px 0' }}>Reading Sales Area from SAP…</div>}
-      {/* No sales area for this customer in this sales org (or SAP could not be read): the payload would
-          fall back to Channel 10 / Division 00 and SAP rejects it with "The sales area could not be
-          determined". Say so here, before the person presses Post. */}
-      {soldToSapCode && !posted && areaStatus !== 'loading' && !areas.length && (
-        <div className="so-group-notice" role="alert" style={{ margin: '0 0 8px' }}>
-          <i className="fa-solid fa-triangle-exclamation" aria-hidden="true" />
-          <span>
-            {areaStatus === 'error'
-              ? <>Could not read this customer's Sales Area from SAP. Posting may fail with &quot;The sales area could not be determined&quot; — try again, or check the customer in SAP.</>
-              : <>Customer <b>{soldToSapCode}</b> has no Sales Area in Sales Org <b>{salesOrg || '—'}</b> in SAP, so SAP will reject the order (&quot;The sales area could not be determined&quot;). Check that the right customer is mapped, or ask master data to extend this customer to Sales Org {salesOrg || '—'}.</>}
-          </span>
-        </div>
-      )}
       <SideList items={items} side="sap" />
     </>
   );
@@ -2585,415 +1922,6 @@ function RowMapTable({
    "Material — Row N" cards instead (see ZohoMaterialPanel, fed via onDealResolved) -- this card
    used to duplicate that as its own "Deal Items vs Document Lines" table, which was removed as
    redundant. Purely informational otherwise -- doesn't feed map.pass/map.errors. */
-/* Deal search (Megachem, 10 Nov 2026):
-   1. Deals of this Customer Code, Stage Draft/Qualification, Meeting/Memo or Sample & Result, whose
-      Material Codes AND quantities match the PO.
-   2. No Deal matches the quantities -> fall back to Customer Code + Material Code only, and the Deal
-      card shows "สินค้าไม่ครบ" in bold red.
-   PO rows of the same material are added together before the quantity is compared (one Deal item may
-   be ordered on two PO rows with different delivery dates, equal or different quantities), and Deal
-   items of the same material are added together too. */
-const DEAL_SEARCH_STAGES = ['draft/qualification', 'meeting/memo', 'sample&result'];
-const dealStageKey = (stage?: string | null) => String(stage || '').replace(/\s+/g, '').toLowerCase();
-
-// A line's Material Code candidates: the code on the PO (OCR/CS) first, then the code mapped by
-// Master Mapping / CS -- either may be the Zoho Material Code (the backend tries them in the same order).
-function lineCodes(line: DocModel['lines'][number]) {
-  return [...new Set([line.extCode, line.materialCode].map((c) => String(c || '').trim().toLowerCase()).filter(Boolean))];
-}
-const dealItemCode = (it: ZohoDealItem) => String(it.materialCode || '').trim().toLowerCase();
-
-const unitKey = (unit?: string | null) => String(unit || '').trim().toLowerCase();
-
-// A quantity given in `unit`, converted into `base`'s Unit (1 Unit = Conversion Ratio Sub Units,
-// same rule as the backend). null = the unit cannot be converted.
-function toDealUnit(qty: number, unit: string | null | undefined, base: ZohoDealItem): number | null {
-  const from = unitKey(unit);
-  const to = unitKey(base.unit);
-  if (!from || !to || from === to) return qty;
-  const ratio = Number(base.conversionRatio);
-  return from === unitKey(base.subUnit) && ratio > 0 ? qty / ratio : null;
-}
-
-type DealCodeCheck = {
-  lines: DocModel['lines'];
-  items: ZohoDealItem[];
-  poQty: number | null;
-  dealQty: number | null;
-  unit: string;
-  qtyOk: boolean;
-};
-
-// Per Material Code that is on both the PO and the Deal: the PO total vs the Deal total, in the Deal's Unit.
-function dealCodeChecks(deal: ZohoDeal, lines: DocModel['lines']) {
-  const dealCodes = new Set(deal.items.map(dealItemCode).filter(Boolean));
-  const byCode = new Map<string, DocModel['lines']>();
-  lines.forEach((line) => {
-    const code = lineCodes(line).find((c) => dealCodes.has(c));
-    if (code) byCode.set(code, [...(byCode.get(code) || []), line]);
-  });
-  const total = (values: (number | null)[]) =>
-    values.every((v): v is number => v != null) ? values.reduce((sum, v) => sum + v, 0) : null;
-  const checks = new Map<string, DealCodeCheck>();
-  byCode.forEach((codeLines, code) => {
-    const items = deal.items.filter((it) => dealItemCode(it) === code);
-    if (!items.length) return;
-    const base = items[0];
-    const poQty = total(codeLines.map((l) => (num(l.qty) > 0 ? toDealUnit(num(l.qty), l.uom, base) : null)));
-    const dealQty = total(items.map((it) => (Number(it.quantity) > 0 ? toDealUnit(Number(it.quantity), it.unit, base) : null)));
-    checks.set(code, {
-      lines: codeLines, items, poQty, dealQty, unit: base.unit || '',
-      qtyOk: poQty != null && dealQty != null && Math.abs(poQty - dealQty) < 0.001,
-    });
-  });
-  return checks;
-}
-
-function dealProductMatch(deal: ZohoDeal, lines: DocModel['lines'], requireQuantity = true) {
-  let matched = 0;
-  let byPoCode = 0; // lines matched by the code on the PO itself (stronger than a mapped code)
-  dealCodeChecks(deal, lines).forEach((c, code) => {
-    if (requireQuantity && !c.qtyOk) return;
-    matched += c.lines.length;
-    byPoCode += c.lines.filter((l) => lineCodes(l)[0] === code).length;
-  });
-  return { matched, byPoCode, total: lines.length, ok: lines.length > 0 && matched === lines.length };
-}
-
-const qtyText = (v: number | null) => (v == null ? '?' : v.toLocaleString('en-US', { maximumFractionDigits: 3 }));
-const shortQtyStyle: React.CSSProperties = { color: '#b91c1c', fontWeight: 700 };
-
-const dealSentenceStyle: React.CSSProperties = {
-  display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', padding: '12px 14px', margin: '4px 0 12px',
-  borderRadius: 10, background: 'var(--brand-soft)',
-};
-
-// The Deal's items in the "Change Deal" popup, each marked with whether a document line matches it
-// Material Code and quantity are compared for both forecast and non-forecast Deals.
-function DealItemsList({ deal, lines }: { deal: ZohoDeal; lines: DocModel['lines'] }) {
-  if (!deal.items.length) return <span className="hint">No Deal Items</span>;
-  const shown = deal.items.slice(0, 6);
-  const checks = dealCodeChecks(deal, lines);
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 13 }}>
-      {shown.map((it, i) => {
-        const c = checks.get(dealItemCode(it));
-        const hit = !!c?.qtyOk;
-        const short = !!c && !c.qtyOk;
-        return (
-          <span key={i} className="hint" style={short ? shortQtyStyle : undefined}>
-            <i className={'fa-solid ' + (hit ? 'fa-check' : short ? 'fa-triangle-exclamation' : 'fa-circle')}
-              title={hit ? 'On the PO, Qty matches' : short ? 'On the PO, Qty differs' : 'Not on the PO'}
-              style={{ color: hit ? 'var(--brand)' : short ? '#b91c1c' : 'var(--g500)', width: 14, fontSize: hit || short ? undefined : 6, verticalAlign: 'middle' }} />{' '}
-            {[it.materialCode, it.materialDescription || it.materialName].filter(Boolean).join(' — ')}
-            {it.quantity != null ? ` · ${deal.isWcd ? 'Forecast ' : ''}${num(it.quantity).toLocaleString('en-US')} ${it.unit || ''}` : ''}
-            {c && c.lines.length > 1 && ` · PO ${c.lines.length} rows = ${qtyText(c.poQty)} ${c.unit}`}
-            {short && ` — สินค้าไม่ครบ (PO ${qtyText(c!.poQty)} / Deal ${qtyText(c!.dealQty)} ${c!.unit})`}
-          </span>
-        );
-      })}
-      {deal.items.length > shown.length && <span className="hint">+{deal.items.length - shown.length} more item(s)</span>}
-    </div>
-  );
-}
-
-/* Deal detail popup (29 Oct 2026, redesigned): summary first (stage, WCD, key numbers and dates),
-   then the rest of the Deal grouped into small sections, then the Deal Items table. Every filled
-   field still appears somewhere; only Zoho's bookkeeping is folded into the footer line. */
-const DEAL_NUMERIC = new Set([
-  'Grand_Total', 'Sub_Total', 'Total_Quantity', 'Amount', 'Probability', 'Expected_Revenue', 'Quantity', 'Unit_Price',
-  'Total_Amount', 'Total_Available', 'SO_Completed', 'SO_Cancelled', 'Price_Sub_Unit', 'Last_Price', 'Conversion_Ratio',
-  'Credit_Limit', 'Remaining_Balance', 'Outstanding_Amount',
-]);
-// Shown in the summary / footer instead of a section.
-const DEAL_SUMMARY = new Set([
-  'Deal_Name', 'Stage', 'Forecast_Status', 'Deal_Number', 'Grand_Total', 'Sub_Total', 'Total_Quantity', 'Closing_Date',
-  'Delivery_Date', 'Created_Time', 'Modified_Time', 'Created_By', 'Modified_By', 'Locked', 'Lock',
-  'Stage_Modified_Time', 'Sales_Cycle_Duration', 'Overall_Sales_Duration', 'Account_Code', 'Account_Name', 'Payment_Currency',
-]);
-const DEAL_SECTIONS: { title: string; apis: string[] }[] = [
-  { title: 'Customer', apis: ['Customer_Ref', 'Contact_Name', 'Tax_ID'] },
-  { title: 'Terms', apis: ['Payment_Terms', 'Incoterms', 'Type', 'Credit_Limit', 'Remaining_Balance', 'Outstanding_Amount'] },
-  { title: 'Sales', apis: ['Owner', 'Probability', 'Expected_Revenue', 'Next_Step', 'Lead_Source', 'Campaign_Source', 'Competitor', 'Reason_For_Loss__s'] },
-];
-// Deal Items columns in reading order; anything else follows.
-const ITEM_ORDER = ['Material_Code', 'Material_Name', 'Description_1', 'Quantity', 'Unit', 'Conversion_Ratio', 'Sub_Unit',
-  'Unit_Price', 'Total_Amount', 'Total_Available', 'SO_Completed', 'SO_Cancelled'];
-
-function dealValue(api: string | null | undefined, v: string): string {
-  if (!v) return '—';
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(v)) return `${formatDate(v.slice(0, 10))} ${v.slice(11, 16)}`;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return formatDate(v);
-  if (api && DEAL_NUMERIC.has(api) && v.trim() !== '' && !Number.isNaN(Number(v)))
-    return Number(v).toLocaleString('en-US', { maximumFractionDigits: 3 });
-  return v;
-}
-
-function DealDetailModal({ dealId, dealBase, onClose, onBack }: {
-  dealId: string | null;
-  dealBase: string | null;
-  onClose: () => void;
-  onBack?: () => void;
-}) {
-  const [detail, setDetail] = useState<ZohoDealDetail | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    if (!dealId) return;
-    let cancelled = false;
-    setDetail(null);
-    setError(null);
-    getZohoDealDetail(dealId)
-      .then((d) => { if (!cancelled) setDetail(d); })
-      .catch((e) => { if (!cancelled) setError(e?.message || 'Could not read this Deal from Zoho CRM'); });
-    return () => { cancelled = true; };
-  }, [dealId]);
-
-  const byApi = new Map((detail?.fields || []).map((f) => [f.api || f.label, f]));
-  const val = (api: string) => byApi.get(api)?.value || '';
-  const wcd = val('Forecast_Status').toLowerCase() === 'yes';
-  const used = new Set<string>([...DEAL_SUMMARY, ...DEAL_SECTIONS.flatMap((x) => x.apis)]);
-  const sections = [
-    ...DEAL_SECTIONS.map((sec) => ({
-      title: sec.title,
-      rows: sec.apis.map((a) => byApi.get(a)).filter((f): f is NonNullable<typeof f> => !!f),
-    })),
-    { title: 'Other', rows: (detail?.fields || []).filter((f) => !used.has(f.api || f.label)) },
-  ].filter((sec) => sec.rows.length > 0);
-
-  // Items: Material (code, then name) first, then the other columns in reading order. The Unit is
-  // shown next to Quantity and the Sub Unit next to Price/Sub Unit, so the table stays narrow.
-  const items = detail?.items;
-  const apis = items?.apis || items?.columns || [];
-  const colIdx = (api: string) => apis.indexOf(api);
-  const cell = (r: string[], api: string) => (api && colIdx(api) >= 0 ? r[colIdx(api)] || '' : '');
-  const subUnitApi = apis.find((a) => /^Sub_Unit\d*$/i.test(a)) || '';
-  const mergedCols = new Set(['Material_Code', 'Material_Name', 'Description_1', 'Unit', subUnitApi]);
-  const restCols = apis.map((a, i) => ({ a, i }))
-    .filter(({ a }) => !mergedCols.has(a))
-    .sort((x, y) => {
-      const ox = ITEM_ORDER.indexOf(x.a); const oy = ITEM_ORDER.indexOf(y.a);
-      return (ox < 0 ? 999 : ox) - (oy < 0 ? 999 : oy) || x.i - y.i;
-    });
-  const itemCell = (r: string[], a: string, i: number) => {
-    const v = r[i];
-    if (!v) return '—';
-    if (a === 'Quantity') return [dealValue(a, v), cell(r, 'Unit')].filter(Boolean).join(' ');
-    if (a === 'Price_Sub_Unit') return [dealValue(a, v), cell(r, subUnitApi)].filter(Boolean).join(' / ');
-    return dealValue(a, v);
-  };
-
-  // Key numbers as tiles, all the same size.
-  const tiles = [
-    { label: 'Customer', value: [val('Account_Code'), val('Account_Name')].filter(Boolean).join(' — ') },
-    { label: 'Grand Total', value: val('Grand_Total') ? [dealValue('Grand_Total', val('Grand_Total')), val('Payment_Currency')].filter(Boolean).join(' ') : '' },
-    { label: 'Total Qty', value: val('Total_Quantity') ? dealValue('Total_Quantity', val('Total_Quantity')) : '' },
-    { label: 'Closing', value: val('Closing_Date') ? dealValue('Closing_Date', val('Closing_Date')) : '' },
-    { label: 'Delivery', value: val('Delivery_Date') ? dealValue('Delivery_Date', val('Delivery_Date')) : '' },
-  ].filter((t) => t.value);
-  const smallTitle: React.CSSProperties = { fontSize: 11, fontWeight: 700, letterSpacing: '.06em', color: 'var(--muted)', margin: 0 };
-
-  return (
-    <Modal open={!!dealId} onClose={onClose} wide>
-      <ModalHeader title={detail ? detail.dealName : 'Deal details'} onClose={onClose} />
-      <div className="card-b" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-        {!detail && !error && <p className="hint">Reading the Deal from Zoho CRM…</p>}
-        {error && <p className="hint" style={{ color: 'var(--red)' }}>{error}</p>}
-        {detail && (
-          <>
-            {/* Status: stage, forecast and Deal No. on one line */}
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-              {val('Stage') && <span className="badge b-ok">{val('Stage')}</span>}
-              <span className={'badge ' + (wcd ? 'b-ok' : 'b-idle')} title={`Forecast Status: ${val('Forecast_Status') || 'blank'}`}>
-                {wcd ? 'Forecast (WCD)' : 'No forecast'}
-              </span>
-              {val('Deal_Number') && (
-                <span className="hint" style={{ marginLeft: 'auto' }}>Deal No. <b style={{ color: 'var(--text)' }}>{val('Deal_Number')}</b></span>
-              )}
-            </div>
-
-            {/* Key numbers */}
-            {tiles.length > 0 && (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10 }}>
-                {tiles.map((t) => (
-                  <div key={t.label} style={{
-                    minWidth: 0,
-                    background: 'var(--line-soft)', borderRadius: 12, padding: '10px 14px',
-                  }}>
-                    <p style={smallTitle}>{t.label.toUpperCase()}</p>
-                    <div style={{ fontWeight: 700, fontSize: 15, marginTop: 2, fontVariantNumeric: 'tabular-nums', overflowWrap: 'anywhere' }}>{t.value}</div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Other fields: one box per section, side by side, all the same size */}
-            {sections.length > 0 && (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 10 }}>
-                {sections.map((sec) => (
-                  <section key={sec.title} style={{ border: '1px solid var(--line)', borderRadius: 12, padding: '10px 14px' }}>
-                    <p style={{ ...smallTitle, marginBottom: 6 }}>{sec.title.toUpperCase()}</p>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(96px, 42%) 1fr', gap: '4px 12px', fontSize: 13, lineHeight: 1.4 }}>
-                      {sec.rows.map((f, i) => (
-                        <Fragment key={(f.api || f.label) + i}>
-                          <span className="hint">{f.label}</span>
-                          <span style={{ fontWeight: 600, overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}>{dealValue(f.api, f.value)}</span>
-                        </Fragment>
-                      ))}
-                    </div>
-                  </section>
-                ))}
-              </div>
-            )}
-
-            {/* Deal Items */}
-            <section style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <p style={smallTitle}>DEAL ITEMS ({items?.rows.length ?? 0})</p>
-              {items && items.rows.length > 0 ? (
-                <div className="tw" style={{ overflowX: 'auto' }}>
-                  <table>
-                    <thead>
-                      <tr>
-                        <th style={{ position: 'sticky', left: 0, zIndex: 1, minWidth: 220 }}>Material</th>
-                        {restCols.map(({ a, i }) => (
-                          <th key={a} style={{ whiteSpace: 'nowrap', textAlign: DEAL_NUMERIC.has(a) ? 'right' : 'left' }}>
-                            {a === 'Price_Sub_Unit' ? 'Price / Sub Unit' : items.columns[i]}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {items.rows.map((r, ri) => {
-                        const code = cell(r, 'Material_Code');
-                        const name = cell(r, 'Description_1') || cell(r, 'Material_Name');
-                        return (
-                          <tr key={ri}>
-                            <td style={{ position: 'sticky', left: 0, zIndex: 1, background: 'var(--card)', minWidth: 220, maxWidth: 300 }}>
-                              <b style={{ whiteSpace: 'nowrap' }}>{code || '—'}</b>
-                              {name && name !== code && (
-                                <div className="hint" title={name} style={{ fontSize: 12, lineHeight: 1.35, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                  {name}
-                                </div>
-                              )}
-                            </td>
-                            {restCols.map(({ a, i }) => (
-                              <td key={a} style={{
-                                whiteSpace: 'nowrap', textAlign: DEAL_NUMERIC.has(a) ? 'right' : 'left', fontVariantNumeric: 'tabular-nums',
-                              }}>{itemCell(r, a, i)}</td>
-                            ))}
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <p className="hint">This Deal has no items.</p>
-              )}
-            </section>
-          </>
-        )}
-
-        {/* Footer: who/when on the left, actions on the right */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', borderTop: '1px solid var(--line)', paddingTop: 12 }}>
-          {detail && (val('Created_Time') || val('Modified_Time')) && (
-            <span className="hint" style={{ fontSize: 12, flex: '1 1 260px' }}>
-              {val('Created_Time') && <>Created {dealValue('Created_Time', val('Created_Time'))}{val('Created_By') ? ` by ${val('Created_By')}` : ''}</>}
-              {val('Modified_Time') && <> · Modified {dealValue('Modified_Time', val('Modified_Time'))}{val('Modified_By') ? ` by ${val('Modified_By')}` : ''}</>}
-            </span>
-          )}
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginLeft: 'auto' }}>
-            {onBack && <button type="button" className="btn" onClick={onBack}><i className="fa-solid fa-arrow-left" /> Back to Deals</button>}
-            {dealId && dealBase && (
-              <a className="btn" href={dealBase + encodeURIComponent(dealId)} target="_blank" rel="noopener noreferrer">
-                Open in Zoho <i className="fa-solid fa-arrow-up-right-from-square" />
-              </a>
-            )}
-            <button type="button" className="btn primary" onClick={onClose}>Close</button>
-          </div>
-        </div>
-      </div>
-    </Modal>
-  );
-}
-
-// Short match status for a Deal card in the list (10 Nov 2026).
-function DealMatchChip({ deal, lines }: { deal: ZohoDeal; lines: DocModel['lines'] }) {
-  const exact = dealProductMatch(deal, lines);
-  const byCode = dealProductMatch(deal, lines, false);
-  const chip: React.CSSProperties = { alignSelf: 'flex-start' };
-  if (exact.ok)
-    return <span className="badge b-ok" style={chip}><i className="fa-solid fa-check" /> Material Code and Qty match the PO</span>;
-  if (byCode.ok) {
-    const short = [...dealCodeChecks(deal, lines).values()].filter((c) => !c.qtyOk);
-    return (
-      <span className="badge b-warn" style={{ ...chip, ...shortQtyStyle }}>
-        <i className="fa-solid fa-triangle-exclamation" /> สินค้าไม่ครบ — {short.map((c) =>
-          `PO ${qtyText(c.poQty)} / Deal ${qtyText(c.dealQty)} ${c.unit}`).join(', ')}
-      </span>
-    );
-  }
-  return (
-    <span className="badge b-idle" style={chip}>
-      {byCode.matched} of {byCode.total} PO item{byCode.total === 1 ? '' : 's'} on this Deal (by Material Code)
-    </span>
-  );
-}
-
-function MatchBadge({ deal, lines }: { deal: ZohoDeal; lines: DocModel['lines'] }) {
-  const m = dealProductMatch(deal, lines);
-  if (!m.ok && dealProductMatch(deal, lines, false).ok) {
-    // Every PO material is on this Deal, but the quantities differ: "สินค้าไม่ครบ" in bold red.
-    const short = [...dealCodeChecks(deal, lines).values()].filter((c) => !c.qtyOk);
-    return (
-      <span className="badge b-warn" style={shortQtyStyle}
-        title={short.map((c) => `${c.items[0].materialCode}: PO ${qtyText(c.poQty)} / Deal ${qtyText(c.dealQty)} ${c.unit}`).join('\n')}>
-        <i className="fa-solid fa-triangle-exclamation" /> สินค้าไม่ครบ — {short.map((c) =>
-          `${c.items[0].materialCode} PO ${qtyText(c.poQty)} / Deal ${qtyText(c.dealQty)} ${c.unit}`).join(', ')}
-      </span>
-    );
-  }
-  // Plain words (29 Oct 2026): what was compared and how many document items passed.
-  const what = 'OCR/CS material codes and combined quantities';
-  const items = `${m.total} item${m.total === 1 ? '' : 's'}`;
-  const text = m.ok
-    ? `All ${items} on the PO: ${what} match this Deal`
-    : `Only ${m.matched} of ${items} on the PO: ${what} match this Deal`;
-  return (
-    <span className={'badge ' + (m.ok ? 'b-ok' : 'b-warn')}
-      title="PO lines for the same product are grouped, then compared by OCR/CS material code and combined quantity">
-      <i className={'fa-solid ' + (m.ok ? 'fa-check' : 'fa-triangle-exclamation')} /> {text}
-    </span>
-  );
-}
-
-function autoPickDeal(deals: ZohoDeal[], lines: DocModel['lines'], poNo?: string | null, quoteDealId?: string | null, customerCode?: string) {
-  // No Deal at all for this customer (Megachem, 11 Nov 2026): "Open a new Deal" is the default.
-  // Deals exist but none matches: '' -- CS picks one or opens a new Deal themselves.
-  if (deals.length === 0) return NEW_DEAL_ID;
-  const sameCustomer = (d: ZohoDeal) =>
-    !!customerCode && String(d.accountCode || '').trim().toLowerCase() === customerCode.trim().toLowerCase();
-  // The PO quotes Megachem's own Quote No.: that Quote's Deal wins before the product check
-  // (27 Oct 2026 rule), whatever its Stage -- as long as it is this customer's Deal.
-  const byQuote = quoteDealId ? deals.find((d) => d.id === quoteDealId && sameCustomer(d)) : undefined;
-  if (byQuote) return byQuote.id;
-  // 1. Customer Code + Stage + Material Code + Qty; 2. else Customer Code + Stage + Material Code.
-  const eligible = deals.filter((d) => DEAL_SEARCH_STAGES.includes(dealStageKey(d.stage))
-    && !!customerCode && String(d.accountCode || '').trim().toLowerCase() === customerCode.trim().toLowerCase());
-  const po = String(poNo || '').trim().toLowerCase();
-  const exact = eligible.filter((d) => dealProductMatch(d, lines).ok);
-  // Exact quantity first; otherwise require all material codes and show the quantity warning.
-  const productMatches = eligible.filter((d) => dealProductMatch(d, lines, false).ok);
-
-  const hits = exact.length ? exact : productMatches;
-  if (!hits.length) return ''; // Wrong/missing codes require review, never silently create a Deal.
-  const refMatch = (d: ZohoDeal) => (po && String(d.customerRef || '').trim().toLowerCase() === po ? 1 : 0);
-  const created = (d: ZohoDeal) => Date.parse(String(d.createdTime || '')) || 0;
-  return [...hits].sort((a, b) => Number(b.id === quoteDealId) - Number(a.id === quoteDealId)
-    || dealProductMatch(b, lines, false).matched - dealProductMatch(a, lines, false).matched
-    || dealProductMatch(b, lines, false).byPoCode - dealProductMatch(a, lines, false).byPoCode
-    || refMatch(b) - refMatch(a) || created(b) - created(a))[0].id;
-}
-
 function ZohoDealCard({
   no,
   customerCode,
@@ -3031,48 +1959,6 @@ function ZohoDealCard({
   const [manualResults, setManualResults] = useState<ZohoDeal[] | null>(null);
   const [manualError, setManualError] = useState<string | null>(null);
 
-  // true once the person picks a Deal themselves (dropdown, AI match, manual search) -- the
-  // automatic product-based pick (autoPickDeal) then stops overriding their choice.
-  const userPicked = useRef(false);
-  // "Change Deal" list open/closed, and the Zoho web address a Deal opens at (dealBase + id).
-  const [listOpen, setListOpen] = useState(false);
-  const [dealFilter, setDealFilter] = useState('');
-  // Deal list shown on the card itself (10 Nov 2026): while no Deal is chosen, or after "Change".
-  const [changing, setChanging] = useState(false);
-  // Deal detail popup: which Deal, and whether it was opened from the "Change Deal" list (Back returns there).
-  const [detailId, setDetailId] = useState<string | null>(null);
-  const [detailFromList, setDetailFromList] = useState(false); // the Deal ticked in the "Change Deal" popup, until "Use this Deal"
-  const [dealBase, setDealBase] = useState<string | null>(null);
-  useEffect(() => {
-    getZohoWebLinks().then((r) => setDealBase(r.dealBase)).catch(() => setDealBase(null));
-  }, []);
-  const pickByUser = (id: string) => {
-    userPicked.current = true;
-    onSelectId(id);
-  };
-  // The Megachem Quote No. the PO refers to, if any, and that Quote's Deal (27 Oct 2026).
-  const quoteRefs = docQuoteRefs(doc.header as Record<string, unknown>, doc.lines);
-  const quoteRefsKey = quoteRefs.join(',');
-  const [quoteRef, setQuoteRef] = useState<{ quoteNo: string; dealId?: string | null; stage?: string | null } | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    setQuoteRef(null);
-    (async () => {
-      for (const no of quoteRefs) {
-        try {
-          const q = await getZohoQuoteByNo(no);
-          // A Completed Quote is never reused (11 Nov 2026), so its Deal is not preferred either.
-          const done = (q.stage || '').trim().toLowerCase() === 'completed';
-          if (!cancelled) setQuoteRef({ quoteNo: q.quoteNo || no, dealId: done ? null : q.dealId, stage: q.stage });
-          return;
-        } catch { /* not a Zoho Quote No. -- try the next */ }
-      }
-    })();
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [quoteRefsKey]);
-  const linesKey = doc.lines.map((l) => [l.extCode ?? '', l.materialCode ?? '', l.desc ?? '', l.qty, l.uom].join('|')).join(';');
-
   useEffect(() => {
     setManualQuery('');
     setManualResults(null);
@@ -3083,29 +1969,13 @@ function ZohoDealCard({
       return;
     }
     let cancelled = false;
-    // Drop the previous customer's Deal straight away (12 Oct 2026): while the new lookup runs --
-    // or if it fails -- nothing stays selected, so Send can't create the order on the old
-    // customer's Deal. The new list re-selects the same Deal if it belongs to this customer too.
-    setListOpen(false);
-    setChanging(false);
-    const keep = userPicked.current ? selectedId : '';
-    userPicked.current = false;
-    setDeals(null);
-    onSelectId('');
     setLoading(true);
     setError(null);
     getZohoDealsByAccountCode(customerCode)
       .then((r) => {
         if (cancelled) return;
         setDeals(r.deals);
-        // A Deal the person chose stays chosen; otherwise the system picks by products (autoPickDeal).
-        // No Deal at all for this customer: autoPickDeal returns "Open a new Deal" (11 Nov 2026).
-        if (keep && r.deals.some((d) => d.id === keep)) {
-          userPicked.current = true;
-          onSelectId(keep);
-        } else {
-          onSelectId(autoPickDeal(r.deals, doc.lines, doc.header.poNo, quoteRef?.dealId, customerCode));
-        }
+        onSelectId(r.deals.some((d) => d.id === selectedId) ? selectedId : r.deals[0]?.id || '');
       })
       .catch((e) => {
         if (!cancelled) setError(e?.message || 'Zoho CRM lookup failed');
@@ -3118,34 +1988,6 @@ function ZohoDealCard({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [customerCode]);
-
-  // Re-check the automatic pick when the document's lines change (e.g. after Mapping fills in the
-  // material codes), as long as the person hasn't chosen a Deal themselves.
-  useEffect(() => {
-    if (!deals || userPicked.current) return;
-    onSelectId(autoPickDeal(deals, doc.lines, doc.header.poNo, quoteRef?.dealId, customerCode));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deals, linesKey, doc.header.poNo, quoteRef?.dealId]);
-
-  // The Deal of the Quote No. on the PO is not in the list (e.g. its Stage moved on after "Convert
-  // to Quote", so the by-account-code lookup filtered it out): fetch it, add it and select it --
-  // only for this customer's Deal, and not when that Quote is already Completed (11 Nov 2026).
-  useEffect(() => {
-    const dealId = quoteRef?.dealId;
-    if (!deals || !dealId || userPicked.current || deals.some((d) => d.id === dealId)) return;
-    if ((quoteRef?.stage || '').trim().toLowerCase() === 'completed') return;
-    let cancelled = false;
-    getZohoDealById(dealId)
-      .then((d) => {
-        if (cancelled || userPicked.current || !d?.id) return;
-        if (!customerCode || String(d.accountCode || '').trim().toLowerCase() !== customerCode.trim().toLowerCase()) return;
-        setDeals((prev) => (prev && !prev.some((x) => x.id === d.id) ? [d, ...prev] : prev));
-        onSelectId(d.id);
-      })
-      .catch(() => { /* not readable -- keep the normal pick */ });
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deals, quoteRef?.dealId, quoteRef?.stage, customerCode]);
 
   const hint = (text: string) => <div className="hint" style={{ padding: '6px 0' }}>{text}</div>;
   const deal = deals?.find((d) => d.id === selectedId);
@@ -3168,7 +2010,6 @@ function ZohoDealCard({
   // match this document's customer, or its Stage is Closed, since the person is choosing it on
   // purpose after seeing why the automatic lookup missed it.
   const selectPickedDeal = (d: ZohoDeal) => {
-    userPicked.current = true;
     setDeals((prev) => [d, ...(prev || []).filter((x) => x.id !== d.id)]);
     onSelectId(d.id);
     setManualResults(null);
@@ -3201,110 +2042,6 @@ function ZohoDealCard({
     raw: d,
   }));
 
-  // Deals in the order they are offered (10 Nov 2026): code + quantity match first, then code match,
-  // then the rest; newest first within each. Up to INLINE_DEALS on the card, the rest under "See more".
-  const INLINE_DEALS = 5;
-  const created = (d: ZohoDeal) => Date.parse(String(d.createdTime || '')) || 0;
-  const rankedDeals = [...(deals || [])].sort((a, b) =>
-    Number(dealProductMatch(b, doc.lines).ok) - Number(dealProductMatch(a, doc.lines).ok)
-    || Number(dealProductMatch(b, doc.lines, false).ok) - Number(dealProductMatch(a, doc.lines, false).ok)
-    || dealProductMatch(b, doc.lines, false).matched - dealProductMatch(a, doc.lines, false).matched
-    || created(b) - created(a));
-  const showList = changing || !selectedId;
-  const choose = (id: string) => {
-    pickByUser(id);
-    setChanging(false);
-    setListOpen(false);
-  };
-
-  // Deal list (10 Nov 2026, simplified): one card per Deal; click a card to use that Deal. The chosen
-  // card has a green border and a filled radio. Details / Open in Zoho sit on the right of each card.
-  const dealRowStyle = (on: boolean, dashed = false): React.CSSProperties => ({
-    display: 'flex', alignItems: 'flex-start', gap: 12, padding: '12px 14px', cursor: 'pointer', textAlign: 'left',
-    border: `1px ${dashed && !on ? 'dashed' : 'solid'} ${on ? 'var(--brand)' : 'var(--line)'}`, borderRadius: 12,
-    background: on ? 'var(--brand-soft)' : 'transparent',
-  });
-  const radio = (on: boolean) => (
-    <i className={on ? 'fa-solid fa-circle-dot' : 'fa-regular fa-circle'}
-      style={{ color: on ? 'var(--brand)' : 'var(--g500)', marginTop: 3, fontSize: 16 }} />
-  );
-  const onKeyPick = (id: string) => (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(id); }
-  };
-  const dealRow = (d: ZohoDeal, fromModal: boolean) => {
-    const on = d.id === selectedId;
-    return (
-      <div key={d.id} role="radio" aria-checked={on} tabIndex={0} style={dealRowStyle(on)}
-        onClick={() => choose(d.id)} onKeyDown={onKeyPick(d.id)}>
-        {radio(on)}
-        <div style={{ flex: '1 1 320px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-            <b style={{ overflowWrap: 'anywhere' }}>{d.dealName}</b>
-            <span className="badge b-idle">{d.stage}</span>
-            <span className={'badge ' + (d.isWcd ? 'b-ok' : 'b-idle')}>{d.isWcd ? 'Forecast (WCD)' : 'No forecast'}</span>
-          </div>
-          <DealMatchChip deal={d} lines={doc.lines} />
-          <DealItemsList deal={d} lines={doc.lines} />
-          <span className="hint" style={{ fontSize: 12 }}>
-            Customer Ref: {d.customerRef || '—'}{d.createdTime ? ` · Created ${formatDate(d.createdTime)}` : ''}
-          </span>
-        </div>
-        <span style={{ display: 'flex', gap: 8, alignItems: 'center' }} onClick={(e) => e.stopPropagation()}>
-          <button type="button" className="btn sm" title="Show everything on this Deal"
-            onClick={() => { if (fromModal) setListOpen(false); setDetailFromList(fromModal); setDetailId(d.id); }}>
-            <i className="fa-solid fa-circle-info" /> Details
-          </button>
-          {dealBase && (
-            <a className="btn sm" href={dealBase + encodeURIComponent(d.id)} target="_blank" rel="noopener noreferrer"
-              title="Open this Deal in Zoho CRM" aria-label="Open this Deal in Zoho CRM">
-              <i className="fa-solid fa-arrow-up-right-from-square" />
-            </a>
-          )}
-        </span>
-      </div>
-    );
-  };
-  const newDealRow = () => {
-    const on = selectedId === NEW_DEAL_ID;
-    return (
-      <div role="radio" aria-checked={on} tabIndex={0} style={dealRowStyle(on, true)}
-        onClick={() => choose(NEW_DEAL_ID)} onKeyDown={onKeyPick(NEW_DEAL_ID)}>
-        {radio(on)}
-        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <b><i className="fa-solid fa-plus" /> Open a new Deal</b>
-          <span className="hint">None of these fit — no forecast (Forecast Status No), Stage “Sales Order Created”</span>
-        </div>
-      </div>
-    );
-  };
-
-  // The Deal list on the card: up to INLINE_DEALS Deals + "Open a new Deal"; "Show all" for the rest.
-  const inlineList = (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <b>Choose the Deal for this Sales Order</b>
-        <span className="hint">— click a Deal to use it ({rankedDeals.length} open in Zoho)</span>
-        <span style={{ flex: 1 }} />
-        {changing && !!selectedId && (
-          <button type="button" className="btn sm" onClick={() => setChanging(false)}>Keep current Deal</button>
-        )}
-      </div>
-      {!selectedId && (
-        <div style={{ color: '#b91c1c', fontWeight: 700 }}>
-          ไม่พบ Deal ที่รหัสสินค้าตรงกับ OCR/CS — ตรวจสอบรหัสใน Deal แล้วเลือก Deal เอง
-        </div>
-      )}
-      {rankedDeals.slice(0, INLINE_DEALS).map((d) => dealRow(d, false))}
-      {newDealRow()}
-      {rankedDeals.length > INLINE_DEALS && (
-        <button type="button" className="btn sm" style={{ alignSelf: 'flex-start' }}
-          onClick={() => { setDealFilter(''); setListOpen(true); }}>
-          Show all {rankedDeals.length} Deals…
-        </button>
-      )}
-    </div>
-  );
-
   return (
     <div className="cmp-card">
       <div className="cmp-head">
@@ -3314,13 +2051,22 @@ function ZohoDealCard({
           <span className="badge b-idle">Reading…</span>
         ) : !customerCode ? (
           <span className="badge b-idle">Waiting for customer</span>
-        ) : selectedId === NEW_DEAL_ID ? (
-          <span className="badge b-idle"><i className="fa-solid fa-plus" /> New Deal · No forecast</span>
+        ) : deals && deals.length === 0 ? (
+          <span className="badge b-fail"><i className="fa-solid fa-xmark" /> No open Deal</span>
         ) : deal ? (
-          <span className="badge b-ok"><i className="fa-solid fa-check" /> Deal selected</span>
+          <span className="badge b-ok"><i className="fa-solid fa-check" /> {deal.stage}</span>
         ) : null}
         <span className="hint">Next step: pick the Deal this document's Sales Order belongs to</span>
         <div className="sp" />
+        {deals && deals.length > 1 && (
+          <select className="cmp-pick" value={selectedId} onChange={(e) => onSelectId(e.target.value)}>
+            {deals.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.dealName}
+              </option>
+            ))}
+          </select>
+        )}
         {deals && deals.length > 1 && (
           <button className="btn sm" style={{ marginLeft: 6 }} onClick={() => setAiOpen(true)}>
             <i className="fa-solid fa-wand-magic-sparkles" /> Ask AI to match
@@ -3337,12 +2083,12 @@ function ZohoDealCard({
           : !deals || deals.length === 0
           ? (
               <>
-                {hint('ไม่พบ Deal ใน Stage Draft/Qualification, Meeting/Memo หรือ Sample & Result สำหรับ Customer Code นี้ กรุณาตรวจสอบข้อมูลก่อนเลือกสร้าง Deal ใหม่')}
+                {hint('No open Deal found for this customer in Zoho CRM')}
                 <div style={{ marginTop: 4 }}>
                   <div className="hint">
                     Not seeing it? A Deal you added won't show here if its Account wasn't linked
                     (so its Account Code doesn't match this customer), or if its Stage is already
-                    Closed. Search by Deal name, customer code or description to check:
+                    Closed. Search by Deal Name to check:
                   </div>
                   <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <input
@@ -3352,7 +2098,7 @@ function ZohoDealCard({
                       value={manualQuery}
                       onChange={(e) => setManualQuery(e.target.value)}
                       onKeyDown={(e) => { if (e.key === 'Enter') runManualDealSearch(); }}
-                      placeholder="Deal name, customer code or description"
+                      placeholder="Deal name"
                       aria-label="Search Deal by name in Zoho CRM"
                     />
                     <button className="btn sm" onClick={runManualDealSearch} disabled={!manualQuery.trim() || manualSearching}>
@@ -3386,61 +2132,14 @@ function ZohoDealCard({
                     </table>
                   )}
                 </div>
-                {/* No Deal for this customer: CS may still open a new Deal (not WCD) after checking. */}
-                <div style={{ marginTop: 12 }}>{newDealRow()}</div>
               </>
             )
-          : showList
-          ? inlineList
-          : (
-            <>
-              {/* Deal in one line (27 Oct 2026, Megachem's option C): which Deal this Sales Order uses,
-                  a link to it in Zoho, and "Change…" -- the other Deals are picked in a popup. */}
-              <div style={dealSentenceStyle}>
-                <i className={'fa-solid ' + (deal ? 'fa-circle-check' : 'fa-circle-plus')} style={{ color: 'var(--brand)', fontSize: 18 }} />
-                <div style={{ flex: '1 1 320px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                    {deal ? (
-                      <>
-                        <span>Using Deal</span>
-                        <b style={{ overflowWrap: 'anywhere' }}>{deal.dealName}</b>
-                        <span className={'badge ' + (deal.isWcd ? 'b-ok' : 'b-idle')}>{deal.isWcd ? 'Forecast (WCD)' : 'No forecast'}</span>
-                        <MatchBadge deal={deal} lines={doc.lines} />
-                      </>
-                    ) : selectedId === NEW_DEAL_ID ? (
-                      <>
-                        <b>A new Deal will be opened</b>
-                        <span className="badge b-idle">No forecast</span>
-                      </>
-                    ) : (
-                      <b style={{ color: '#b91c1c' }}>ไม่พบ Deal ที่รหัสสินค้าตรงกับ OCR/CS — ตรวจสอบรหัสใน Deal</b>
-                    )}
-                  </div>
-                  <span className="hint">
-                    {userPicked.current
-                      ? 'Chosen by you'
-                      : deal
-                      ? quoteRef?.dealId === deal.id
-                        ? `Picked automatically — the PO refers to Quote ${quoteRef.quoteNo}, which is on this Deal`
-                        : dealProductMatch(deal, doc.lines).ok
-                          ? 'Picked automatically — Customer Code, Material Code and Quantity match'
-                          : 'Picked automatically by Customer Code and Material Code — Quantity is different (สินค้าไม่ครบ), please review before sending'
-                      : selectedId === NEW_DEAL_ID
-                      ? 'None of the open Deals has this document\'s products — Forecast Status No, Stage “Sales Order Created”'
-                      : ''}
-                  </span>
-                </div>
-                {deal && (
-                  <button type="button" className="btn sm" onClick={() => { setDetailFromList(false); setDetailId(deal.id); }}>
-                    <i className="fa-solid fa-circle-info" /> Details
-                  </button>
-                )}
-                <button type="button" className="btn sm" onClick={() => setChanging(true)}>
-                  Change… <span className="hint">({deals.length} open)</span>
-                </button>
-              </div>
-              {deal && (
-            <>
+          : deal && (
+              // Deal Items vs Document Lines used to be compared line-by-line here too, but
+              // that duplicated the per-line "Material -- Row N" cards below (see
+              // ZohoMaterialPanel), which already match each document line against this same
+              // Deal's Ordered Items -- removed per user request, kept only the header-level
+              // PO No./Delivery Date check.
               <RowMapTable
                 docLabel="Document"
                 srcLabel={deal.dealName}
@@ -3459,40 +2158,8 @@ function ZohoDealCard({
                   },
                 ]}
               />
-            </>
             )}
-            </>
-          )}
       </div>
-      <Modal open={listOpen} onClose={() => setListOpen(false)} wide>
-        <ModalHeader title={`All Deals (${rankedDeals.length})`} onClose={() => setListOpen(false)} />
-        <div className="card-b" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <input type="search" className="input" aria-label="Search Deals by code, name or description"
-            placeholder="Deal / Material code, name or description…"
-            value={dealFilter} onChange={(e) => setDealFilter(e.target.value)} />
-          <span className="hint">Click a Deal to use it.</span>
-          <div role="radiogroup" aria-label="Deal for this Sales Order" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {rankedDeals.map((d) => {
-              const q = dealFilter.trim().toLocaleLowerCase();
-              const values = [d.dealName, d.accountCode, ...d.items.flatMap((it) =>
-                [it.materialCode, it.materialName, it.materialDescription])];
-              const score = !q ? 1 : d.items.some((it) => it.materialCode?.trim().toLocaleLowerCase() === q) ? 1000
-                : values.some((v) => v?.toLocaleLowerCase().includes(q)) ? 100 : 0;
-              return { d, score };
-            }).filter(({ score }) => score > 0).sort((a, b) => b.score - a.score).map(({ d }) => dealRow(d, true))}
-            {newDealRow()}
-          </div>
-          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-            <button type="button" className="btn" onClick={() => setListOpen(false)}>Close</button>
-          </div>
-        </div>
-      </Modal>
-      <DealDetailModal
-        dealId={detailId}
-        dealBase={dealBase}
-        onClose={() => setDetailId(null)}
-        onBack={detailFromList ? () => { setDetailId(null); setListOpen(true); } : undefined}
-      />
       <CompareModal<ZohoDeal>
         open={aiOpen}
         onClose={() => setAiOpen(false)}
@@ -3501,7 +2168,7 @@ function ZohoDealCard({
         candidates={dealCandidates}
         providers={ocrProviders || []}
         onUse={(d) => {
-          pickByUser(d.id);
+          onSelectId(d.id);
           setAiOpen(false);
         }}
       />
@@ -3518,144 +2185,6 @@ function qtyTxt(n: unknown) {
    of this customer+material (shown as the "From history" hint) and can be changed here from the full
    list (DB master + live SAP). Person IDs that aren't in the list yet (the current value, or the
    suggestion) are still offered so nothing is lost. */
-/* Customer candidates (7 Oct 2026): when the mapping can't tell which of several master customer
-   codes is meant (the same name or Tax ID sits on more than one code, e.g. two branches of one
-   company), list those codes from Master Mapping so the person picks one directly — with a pointer
-   to Search SAP/Zoho or "Select master mapping" when none of them is right. */
-function CustomerCandidatesPanel({
-  codes,
-  masters,
-  companyCode,
-  isMgt,
-  disabled,
-  onPick,
-  suggestOnly,
-}: {
-  codes: string[];
-  masters: MastersData;
-  companyCode: string;
-  isMgt?: boolean;
-  disabled?: boolean;
-  onPick: (code: string) => void;
-  /** true = a code is already matched; these are only other codes with the same Tax ID. */
-  suggestOnly?: boolean;
-}) {
-  const s = (v: unknown) => String(v ?? '').trim();
-  const items = codes.map((code) => {
-    const rows = masters.customers.filter((c) => s(c.ComcompyCodeSAP) === code && s(c.SalesOrg) === companyCode);
-    const docNames = [...new Set(rows.map((r) => s(r.CompanyName)).filter(Boolean))];
-    const sapName = rows.map((r) => s(r.CompanyNameSAP)).find(Boolean) || '';
-    const taxId = rows.map((r) => s(r.TaxId)).find(Boolean) || '';
-    const shipTos = masters.shiptos.filter((x) => s(x.SalesOrg) === companyCode && s(x.CustomerCode) === code);
-    return { code, rows, docNames, sapName, taxId, shipTos };
-  });
-  return (
-    <div style={{ padding: '6px 0' }}>
-      <div className="hint" style={{ marginBottom: 6 }}>
-        {suggestOnly ? (
-          <>
-            <i className="fa-solid fa-lightbulb" /> Other code{codes.length > 1 ? 's' : ''} in Master Mapping with the
-            same Tax ID — switch only if the match above is wrong:
-          </>
-        ) : (
-          <>
-            <i className="fa-solid fa-triangle-exclamation" /> This customer matches <b>{codes.length}</b> codes in
-            Master Mapping — pick the right one:
-          </>
-        )}
-      </div>
-      <table className="cmp">
-        <tbody>
-          {items.map((it) => (
-            <tr key={it.code}>
-              <td>
-                <b>{it.code}</b>
-                {it.sapName ? <> — {it.sapName}</> : null}
-                {it.docNames.length > 0 && <div className="hint">Name on documents: {it.docNames.join(' / ')}</div>}
-                {it.taxId && <div className="hint">Tax ID: {it.taxId}</div>}
-                <CandidateSoldToAddress code={it.code} rows={it.rows} isMgt={isMgt} />
-                <div className="hint">
-                  Ship-to:{' '}
-                  {it.shipTos.length === 0
-                    ? 'none on file'
-                    : it.shipTos.slice(0, 3).map((x) => s(x.ShipToName) || s(x.SapShipToCode)).join(' / ') +
-                      (it.shipTos.length > 3 ? ` (+${it.shipTos.length - 3} more)` : '')}
-                </div>
-              </td>
-              <td>
-                <button className={'btn sm' + (suggestOnly ? '' : ' primary')} disabled={disabled} onClick={() => onPick(it.code)}>
-                  {suggestOnly ? 'Switch to this' : 'Use this'}
-                </button>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {!suggestOnly && (
-      <small className="master-field-help">
-        None of these? Use “{isMgt ? 'Search Zoho' : 'Search SAP'}” above, or pick from “-- Select master mapping --”.
-        The name on this document will be remembered for the code you choose.
-      </small>
-      )}
-    </div>
-  );
-}
-
-/* The customer's own (Sold-to / billing) address for one candidate code — not a Ship-to — so two
-   codes with the same name and Tax ID (head office vs branch) can be told apart. Taken from the
-   Customer master row when it was saved with an address (Use & Save from SAP/Zoho fills
-   HouseNumber/Street.../PostCode), otherwise read live: Zoho Account Sold-to for MGT, the SAP
-   Business Partner address for GLC. */
-const joinAddress = (parts: unknown[]) => parts.map((p) => String(p ?? '').trim()).filter(Boolean).join(' ');
-
-function CandidateSoldToAddress({ code, rows, isMgt }: { code: string; rows: Record<string, any>[]; isMgt?: boolean }) {
-  const fromMaster =
-    rows
-      .map((r) => joinAddress([r.HouseNumber, r.Street, r.Street2, r.Street3, r.Street4, r.Street5, r.District, r.DifferenceCity, r.City, r.PostCode]))
-      .find(Boolean) || '';
-  const [live, setLive] = useState('');
-  const [state, setState] = useState<'idle' | 'loading' | 'done' | 'error'>('idle');
-
-  useEffect(() => {
-    if (fromMaster || !code) return;
-    let cancelled = false;
-    setState('loading');
-    const stripZeros = (v: string) => v.replace(/^0+/, '');
-    const lookup: Promise<string> = isMgt
-      ? getZohoAccountSoldToByCode(code).then((i) =>
-          i
-            ? joinAddress([i.houseNumber, i.street, i.street2, i.street3, i.street4, i.street5, i.district, i.differenceCity, i.city, i.postCode]) ||
-              String(i.address ?? '').trim()
-            : '',
-        )
-      : searchSapBusinessPartner({ code, top: 5 }).then((r) => {
-          const bp = r.results.find((b) => stripZeros(String(b.businessPartnerId ?? '')) === stripZeros(code));
-          return bp
-            ? joinAddress([bp.addressHouseNumber, bp.addressStreet, bp.addressStreet2, bp.addressStreet3, bp.addressStreet4, bp.addressStreet5,
-                bp.addressDistrict, bp.addressDifferenceCity, bp.addressCity, bp.addressPostalCode])
-            : '';
-        });
-    lookup
-      .then((a) => { if (!cancelled) { setLive(a); setState('done'); } })
-      .catch(() => { if (!cancelled) setState('error'); });
-    return () => { cancelled = true; };
-  }, [code, fromMaster, isMgt]);
-
-  const text = fromMaster || live;
-  return (
-    <div className="hint">
-      Address:{' '}
-      {text
-        ? text
-        : state === 'loading'
-          ? `reading from ${isMgt ? 'Zoho CRM' : 'SAP'}…`
-          : state === 'error'
-            ? `${isMgt ? 'Zoho CRM' : 'SAP'} is not available right now`
-            : 'none on file'}
-    </div>
-  );
-}
-
 function SalesEmployeePicker({
   value,
   suggestion,
@@ -3671,8 +2200,6 @@ function SalesEmployeePicker({
 }) {
   const nameById = new Map<string, string>();
   for (const e of list) if (e.name) nameById.set(e.personId, e.name);
-  const salesGroupOf = (id: string) => list.find((e) => e.personId === id)?.salesGroup || '';
-  const salesGroup = value ? salesGroupOf(value) : '';
   if (suggestion?.personId && suggestion.name) nameById.set(suggestion.personId, suggestion.name);
 
   const label = (id: string) => {
@@ -3700,15 +2227,6 @@ function SalesEmployeePicker({
           </span>
         ) : (
           <span className="badge b-idle" style={{ marginLeft: 8 }}>Not selected</span>
-        )}
-        {value && (
-          <span
-            className={'badge ' + (salesGroup ? 'b-ok' : 'b-warn')}
-            style={{ marginLeft: 8 }}
-            title="Sales Group = this person's Division in Ms_User. The Sales Order header uses the first line's Sales Group."
-          >
-            <i className="fa-solid fa-people-group" /> Sales Group: {salesGroup || 'not set'}
-          </span>
         )}
       </div>
       <div className="cmp-body" style={{ display: 'block' }}>
@@ -3766,12 +2284,6 @@ interface Props {
   onQuickAddMaterial: (i: number) => void;
   onUseSapMaterial: (i: number, material: SapMaterial) => void;
   onAddUomRule: (i: number) => void;
-  /** GLC Sales Order: mark a line as a freight charge (sent as the Freight condition, not an item),
-   *  as an item, or '' = let the system decide from the line's wording (utils/soCharges). */
-  onSetLineCharge?: (i: number, value: 'freight' | 'item' | '') => void;
-  /** Confirm a row added after the last mapping run (Add Row): runs the mapping again so the new
-   *  row gets matched, without scrolling the page. */
-  onConfirmLine?: () => void;
   /** GLC Sales Order only: the full Sales Employee pick list (DB master + live SAP), the per-line
    *  history suggestion (who handled this customer+material last time), and the setter that stores
    *  the chosen Person ID on the line (extra.salesEmployee → SAP item field YY1_SDSalesEmployeeI_SDI). */
@@ -3830,14 +2342,8 @@ interface Props {
   /** MGT/Zoho only: the matched Deal's Ordered Items, shown as the material candidates in the
    *  per-line Material cards (there is no global Zoho material search). */
   dealItems?: ZohoDealItem[];
-  /** MGT/Zoho only: the selected Deal is WCD (Forecast Status Yes) -- then lines may only be its own
-   *  items; otherwise (no Deal / not WCD) the Material cards can also search all Zoho Materials. */
-  dealIsWcd?: boolean;
   /** MGT/Zoho only: pick a Deal Ordered Item for line i and save it as a CustomerMaterial mapping. */
   onUseZohoMaterial?: (i: number, item: ZohoDealItem) => void;
-  /** MGT/Zoho only: use a Deal item / Zoho Material on line i for THIS document only (the line was
-   *  already matched, e.g. by Master Mapping) -- Master Mapping is not changed. */
-  onPickZohoMaterialForDoc?: (i: number, item: ZohoDealItem) => void;
 }
 
 export default function MappingCards({
@@ -3856,8 +2362,6 @@ export default function MappingCards({
   onQuickAddMaterial,
   onUseSapMaterial,
   onAddUomRule,
-  onSetLineCharge,
-  onConfirmLine,
   salesEmployees,
   lineSalesEmpSuggest,
   onSetLineSalesEmployee,
@@ -3878,9 +2382,7 @@ export default function MappingCards({
   onDealResolved,
   detailContent,
   dealItems,
-  dealIsWcd,
   onUseZohoMaterial,
-  onPickZohoMaterialForDoc,
 }: Props) {
   const { ocrProviders } = useMeta();
   const [vendorAiOpen, setVendorAiOpen] = useState(false);
@@ -4125,7 +2627,6 @@ export default function MappingCards({
         no={n}
         title="Customer"
         r={c}
-        codeLabel={isMgt ? 'Zoho' : 'SAP'}
         picker={
           <>
             {headerSel('customers', 'customer', c.code)}
@@ -4144,16 +2645,7 @@ export default function MappingCards({
         }
         sourceLabel={isMgt ? 'Data from Zoho CRM' : undefined}
         sapSlot={
-          !customerSapOpen && c.status === 'fail' && (c.cands?.length ?? 0) > 1 ? (
-            <CustomerCandidatesPanel
-              codes={c.cands || []}
-              masters={masters}
-              companyCode={companyCode}
-              isMgt={isMgt}
-              disabled={posted}
-              onPick={(code) => onManualHeader('customer', code)}
-            />
-          ) : customerSapOpen ? (
+          customerSapOpen ? (
             isMgt ? (
               <ZohoCustomerPanel
                 customerName={doc.header.customerName}
@@ -4189,14 +2681,10 @@ export default function MappingCards({
             // populated section below (n.3 Credit & Payment Terms) -- showing them here too,
             // usually blank, was confusing duplication. Name + Tax Registration No (the actual
             // identity-match fields) stay.
-            <>
-              <SideList
-                items={(c.sap || []).filter((f) => !['Sales Org / Channel / Div', 'Payment Terms', 'Currency'].includes(f.label))}
-                side="sap"
-                system="Zoho CRM"
-              />
-              <ZohoCustomerBrief customerCode={c.code} masters={masters} />
-            </>
+            <SideList
+              items={(c.sap || []).filter((f) => !['Sales Org / Channel / Div', 'Payment Terms', 'Currency'].includes(f.label))}
+              side="sap"
+            />
           ) : (
             // GLC (SAP): same SAP field list, but the "Payment Terms" row is filled live from the
             // SAP customer master (mapped code -> text), inline with the rest of the customer data.
@@ -4210,18 +2698,6 @@ export default function MappingCards({
               onSetSalesArea={onSetSalesArea}
             />
           )
-        }
-        sapExtra={
-          !customerSapOpen && c.status !== 'fail' && !posted && (c.cands?.length ?? 0) > 0 ? (
-            <CustomerCandidatesPanel
-              codes={c.cands || []}
-              masters={masters}
-              companyCode={companyCode}
-              isMgt={isMgt}
-              onPick={(code) => onManualHeader('customer', code)}
-              suggestOnly
-            />
-          ) : undefined
         }
       >
         {/* Ship-to lives inside the Customer card as a sub-section instead of its own numbered
@@ -4289,9 +2765,7 @@ export default function MappingCards({
                   }}
                 />
               ) : (
-                isMgt
-                  ? <ZohoShipToSideList items={sh.sap} customerCode={c.code} shipToCode={sh.code} />
-                  : <SideList items={sh.sap} side="sap" system="SAP" />
+                <SideList items={sh.sap} side="sap" />
               )}
             </div>
           </div>
@@ -4308,8 +2782,7 @@ export default function MappingCards({
             </div>
             <div className="cmp-body">
               <div className="cmp-col">
-                {/* Same table style as the Ship-to rows above (was plain text). */}
-                <SideList items={[{ label: 'Sold-to Address', value: String(doc.header.customerAddress || '') }]} side="doc" />
+                {doc.header.customerAddress || <span className="hint">—</span>}
               </div>
               <div className="cmp-arrow">→</div>
               <div className="cmp-col sap">
@@ -4364,126 +2837,17 @@ export default function MappingCards({
   // Conversion sub-section is hidden for MGT (an MGT Sales Order goes to Zoho, not SAP).
   const matCards = doc.lines.map((l, i) => {
     const r = map.lines[i];
+    // Mapping result from before lines were added (stale until the next Run Mapping) — no card yet.
+    if (!r) return null;
+    const u = r.unit || { doc: [], sap: [], status: 'idle' };
+
     // Withholding tax / VAT / customs-duty rows are taxes, not items — they are recorded in the
     // Tax and Withholding Tax tabs and have no material to match. Offering a material search for
     // "VAT 7% <vendor> <invoice no>" only produces unrelated suggestions, so no card is drawn.
     // Checked on the line itself as well as the mapping status, so the card disappears even on a
     // mapping result produced before the backend learned to skip them.
     const taxRow = ['WHT', 'VAT', 'DUTY'].includes(String(l.extCode || '').trim().toUpperCase());
-    // Row added after the last mapping run (Add Row) — no mapping result for it yet. Show a
-    // placeholder card with a Confirm button that maps it (same as Step 2, without scrolling).
-    if (!r) {
-      if (taxRow) return null;
-      const docText = [l.extCode, l.desc].filter((x) => String(x ?? '').trim()).join(' — ');
-      return (
-        <div key={i} className="cmp-card">
-          <div className="cmp-head">
-            <span className="cmp-no">{`${nMat}.${i + 1}`}</span>
-            <b>{`Item — Row ${i + 1}`}</b>
-            <span className="badge b-idle">New row</span>
-            <div className="sp" />
-            {!posted && onConfirmLine && (
-              <button
-                className="btn primary sm"
-                onClick={onConfirmLine}
-                disabled={!docText}
-                title={docText ? 'Map this new row' : 'Enter the item code or description first'}
-              >
-                <i className="fa-solid fa-check" /> Confirm
-              </button>
-            )}
-          </div>
-          <div className="cmp-body">
-            <div className="cmp-col">
-              <div className="cmp-label"><i className="fa-solid fa-file-lines" /> Data from Document</div>
-              <div className="hint">{docText || 'Empty row — enter the item code / description in the Detail table first.'}</div>
-            </div>
-            <div className="cmp-arrow">→</div>
-            <div className="cmp-col sap">
-              <div className="cmp-label"><i className="fa-solid fa-building-columns" /> {isMgt ? 'Data from Zoho CRM' : 'Data from SAP'}</div>
-              <div className="hint">Click Confirm to match this row.</div>
-            </div>
-          </div>
-        </div>
-      );
-    }
-    const u = r.unit || { doc: [], sap: [], status: 'idle' };
     if (taxRow || r.status === 'skip') return null;
-
-    // GLC freight charge (SHIPPING / ค่าขนส่ง): no Material to match -- its amount is sent as the
-    // Freight condition on the Sales Order header. One click turns it back into a normal item.
-    if (r.status === 'charge') {
-      const amt = num(l.amount) || num(l.qty) * num(l.price);
-      return (
-        <div key={i} className="cmp-card">
-          <div className="cmp-head">
-            <span className="cmp-no">{`${nMat}.${i + 1}`}</span>
-            <b>{`Item — Row ${i + 1}`}</b>
-            <span className="badge b-idle"><i className="fa-solid fa-truck" /> Freight charge</span>
-            <span className="hint">{r.method || ''}</span>
-            <div className="sp" />
-            {!posted && onSetLineCharge && (
-              <button className="btn sm" onClick={() => onSetLineCharge(i, 'item')} title="Map this line to a Material like any other item">
-                <i className="fa-solid fa-box" /> This is an item
-              </button>
-            )}
-          </div>
-          <div className="cmp-body">
-            <div className="cmp-col">
-              <div className="cmp-label"><i className="fa-solid fa-file-lines" /> Data from Document</div>
-              <SideList items={r.doc} side="doc" />
-              {(!r.doc || r.doc.length === 0) && (
-                <div className="hint">{[l.extCode, l.desc].filter(Boolean).join(' — ')}</div>
-              )}
-            </div>
-            <div className="cmp-arrow">→</div>
-            <div className="cmp-col sap">
-              <div className="cmp-label"><i className="fa-solid fa-building-columns" /> Data from SAP</div>
-              <div style={{ padding: '6px 0' }}>
-                <b>Freight</b> {num(amt).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}{' '}
-                {String(doc.header.currency || 'THB')}
-                <div className="hint">
-                  Sent as the Freight condition on the Sales Order header (not an item, no Material needed). With
-                  several Sales Orders, choose which one carries it in Step 3.
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    // MGT: a Deal item / Zoho Material picked for this line. A row that is not matched yet learns it
-    // (CustomerMaterial, as before); a row already matched (Master Mapping or an earlier pick) is
-    // changed for THIS document only and Master Mapping is left alone (Megachem, 5 Nov 2026).
-    const pickZohoItem = (it: ZohoDealItem) => {
-      const code = (it.materialCode || '').trim();
-      // Only a line that is really matched now (ok / manual) is changed for this document only; a
-      // "Not found" line learns the pick (Master Mapping), whatever code it may still carry.
-      const matched = (r.status === 'ok' || r.status === 'manual') && !!r.code;
-      if (matched && code && code !== r.code && onPickZohoMaterialForDoc) onPickZohoMaterialForDoc(i, it);
-      else onUseZohoMaterial?.(i, it);
-    };
-    const docOnly = isMgt && /this document only/i.test(r.method || '');
-    // MGT dropdown, Zoho-style: Master Mapping, then the Deal's items, then (no Deal / not WCD) a live
-    // search of all Zoho Materials. Ranked by words in common, so a pasted PO line works.
-    const mgtMatOpts: MaterialSearchOption[] = isMgt
-      ? [
-          ...matOpts.map((o) => ({ ...o, group: 'Master Mapping', source: 'local' as const })),
-          ...(dealItems || [])
-            .filter((it) => (it.materialCode || '').trim())
-            .map((it) => ({
-              value: (it.materialCode || '').trim(),
-              description: it.materialDescription || it.materialName || '',
-              label: `${(it.materialCode || '').trim()} — ${it.materialDescription || it.materialName || ''}`,
-              searchText: [it.materialName, it.materialDescription].filter(Boolean).join(' '),
-              hint: zohoOptionHint(it),
-              group: dealIsWcd ? 'Deal items (Forecast (WCD) — only these can be sent)' : 'Deal items',
-              source: 'deal' as const,
-              data: it,
-            })),
-        ]
-      : [];
 
     return (
       <CmpCard
@@ -4491,8 +2855,7 @@ export default function MappingCards({
         no={`${nMat}.${i + 1}`}
         title={`Item — Row ${i + 1}`}
         r={r}
-        codeLabel={isMgt ? 'Zoho' : 'SAP'}
-        sourceLabel={isMgt ? 'Data from Zoho CRM' : undefined}
+        sourceLabel={isMgt ? 'Data from Zoho CRM (Deal)' : undefined}
         picker={
           <>
             {/* Type to search the CustomerMaterial options by description/code and pick a
@@ -4506,36 +2869,6 @@ export default function MappingCards({
                 CustomerMaterial row is ensured for THIS customer and the SAP unit is checked/
                 confirmed, so "DATA FROM SAP" fills in the same as picking straight from SAP.
                 Clearing the field (no option) and the MGT/Zoho path both keep the plain set. */}
-            {isMgt ? (
-              <MaterialSearchSelect
-                options={mgtMatOpts}
-                value={r.code || ''}
-                currentLabel={r.text && r.text !== r.code ? r.text : undefined}
-                disabled={posted}
-                fuzzy
-                remoteLabel="Zoho"
-                emptyLabel="-- Select or paste to search --"
-                searchPlaceholder="Type or paste the PO line / Material code…"
-                searchSap={dealIsWcd ? undefined : async (keyword) =>
-                  (await searchZohoMaterials(keyword)).materials
-                    .filter((m) => (m.code || '').trim())
-                    .map((m) => ({
-                      value: (m.code || '').trim(),
-                      description: m.description || m.name || '',
-                      label: `${(m.code || '').trim()} — ${m.description || m.name || ''}`,
-                      searchText: [m.name, m.description].filter(Boolean).join(' '),
-                      hint: zohoOptionHint(m),
-                      group: 'Zoho Materials',
-                      source: 'zoho' as const,
-                      data: zohoHitAsItem(m),
-                    }))}
-                onChange={(value, option) => {
-                  if (option && (option.source === 'deal' || option.source === 'zoho') && option.data)
-                    pickZohoItem(option.data as ZohoDealItem);
-                  else onManualLine(i, value);
-                }}
-              />
-            ) : (
             <MaterialSearchSelect
               options={matOpts}
               value={r.code || ''}
@@ -4549,14 +2882,7 @@ export default function MappingCards({
                 }
               }}
             />
-            )}
             {r.status === 'fail' && addBtn('Add New Item', () => onQuickAddMaterial(i))}
-            {!isMgt && !posted && onSetLineCharge && r.status === 'fail' && (
-              <button className="btn sm" style={{ marginLeft: 6 }} onClick={() => onSetLineCharge(i, 'freight')}
-                title="Not goods: send this amount as the Freight condition on the Sales Order">
-                <i className="fa-solid fa-truck" /> Freight charge
-              </button>
-            )}
             {!posted && (
               <button
                 className={'btn sm' + (matSapOpen[i] ? ' primary' : '')}
@@ -4570,43 +2896,15 @@ export default function MappingCards({
           </>
         }
         sapSlot={
-          !matSapOpen[i]
-            ? (
-                // GLC: a row not in Master Mapping yet shows what this customer bought before
-                // straight away (one shared lookup per customer), before anyone opens Search SAP.
-                !isMgt && !posted && r.status === 'fail' && !r.code ? (
-                  <SoldMaterialsSuggestions
-                    customer={map.header.customer?.sapCode || map.header.customer?.code}
-                    docDescription={l.desc}
-                    docCode={l.extCode}
-                    disabled={posted}
-                    onUse={(m) => onUseSapMaterial(i, m)}
-                    fallback={<SideList items={r.sap} side="sap" />}
-                  />
-                ) : isMgt ? (
-                  <>
-                    {docOnly && (
-                      <div className="hint" style={{ padding: '4px 0' }}>
-                        <i className="fa-solid fa-thumbtack" /> <b>{r.text || r.code}</b> — used for this document only.
-                        Master Mapping is unchanged, so the next document still gets the usual match.
-                      </div>
-                    )}
-                    <ZohoItemSideList r={r} line={l} dealItems={dealItems} />
-                  </>
-                ) : undefined
-              )
+          !matSapOpen[i] ? undefined
             : isMgt ? (
               <ZohoMaterialPanel
                 dealItems={dealItems || []}
                 docDescription={l.desc}
                 docCode={l.extCode}
                 disabled={posted}
-                allowZohoSearch={!dealIsWcd}
-                accountCode={map.header.customer?.code || undefined}
-                docQty={l.qty}
-                docUom={l.uom}
                 onUse={(it) => {
-                  pickZohoItem(it);
+                  onUseZohoMaterial?.(i, it);
                   setMatSapOpen((prev) => ({ ...prev, [i]: false }));
                 }}
               />
@@ -4653,7 +2951,7 @@ export default function MappingCards({
               </div>
               <div className="cmp-arrow">→</div>
               <div className="cmp-col sap">
-                <SideList items={u.sap} side="sap" system={isMgt ? 'Zoho CRM' : 'SAP'} />
+                <SideList items={u.sap} side="sap" />
               </div>
             </div>
           </div>
